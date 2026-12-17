@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Monitor Inspector | Automated RCA</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root { --background:#0b0f19; --card:#111827; --border:#1f2937; --foreground:#f3f4f6; --muted:#9ca3af; }
+    body { background:var(--background); color:var(--foreground); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:1rem; }
+    .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  </style>
+</head>
+<body class="p-4 md:p-8 antialiased">
+<div id="app" class="max-w-5xl mx-auto space-y-5">
+  <div class="card p-6 text-sm text-[var(--muted)]">Analysing logs around the alert time…</div>
+</div>
+<script>
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  const fmt = iso => iso ? new Date(iso).toISOString().replace('T', ' ').slice(0, 19) + ' UTC' : 'n/a';
+  const qs = new URLSearchParams(location.search);
+
+  async function load(windowMin) {
+    const params = new URLSearchParams({ monitorId: qs.get('monitorId') || '', windowMin: String(windowMin || qs.get('windowMin') || 20) });
+    if (qs.get('ts')) params.set('ts', qs.get('ts'));
+    if (qs.get('group')) params.set('group', qs.get('group'));
+    const app = document.getElementById('app');
+    try {
+      const res = await fetch('/api/rca?' + params);
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || res.status);
+      const inv = d.investigation, pa = d.preAnalysis;
+      app.innerHTML = `
+        <header class="card p-6 space-y-2">
+          <div class="text-xs uppercase tracking-wider text-[var(--muted)]">Automated root-cause analysis</div>
+          <h1 class="text-xl font-bold">${esc(d.monitor.name)}</h1>
+          <div class="text-sm text-[var(--muted)]">Alert time <b class="text-gray-200">${fmt(inv.timestamp)}</b>${d.group ? ` · group <b class="text-gray-200">${esc(d.group)}</b>` : ''} · analysed window ${fmt(inv.from)} → ${fmt(inv.to)}</div>
+          <div class="flex flex-wrap gap-2 pt-1">
+            <a target="_blank" href="${esc(d.monitor.url)}" class="px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold">Open monitor</a>
+            <a target="_blank" href="${esc(inv.datadogLogsUrl)}" class="px-3 py-1.5 rounded-md bg-gray-800 hover:bg-gray-700 border border-gray-700 text-xs font-semibold">Open logs for this window</a>
+            ${[20, 60, 120].map(w => `<button onclick="load(${w})" class="px-3 py-1.5 rounded-md text-xs border border-gray-700 ${Number(inv.windowMin) === w ? 'bg-indigo-700 text-white' : 'bg-gray-900 text-gray-300'}">${w} min window</button>`).join('')}
+          </div>
+        </header>
+
+        <section class="card p-6 space-y-3 border-l-4 ${inv.totalSampledLogs ? 'border-l-rose-500' : 'border-l-amber-500'}">
+          <div class="text-xs uppercase tracking-wider text-[var(--muted)]">Probable root cause</div>
+          <div class="text-lg font-semibold">${esc(inv.rootCauseCategory)}</div>
+          <p class="text-sm text-gray-300">${esc(inv.diagnosis)}</p>
+          <div class="rounded-lg bg-[#0b1220] border border-[var(--border)] p-3 text-sm"><b>Recommended action:</b> ${esc(inv.recommendedAction)}</div>
+        </section>
+
+        <div class="grid md:grid-cols-2 gap-5">
+          <section class="card p-6 space-y-2">
+            <div class="font-semibold text-sm">Top error signatures (${inv.totalSampledLogs} logs sampled)</div>
+            ${inv.topSignatures.length ? inv.topSignatures.map(s => `<div class="flex gap-3 text-xs"><span class="font-bold text-rose-300 w-8 shrink-0">${s.count}×</span><span class="mono break-all text-gray-300">${esc(s.signature)}</span></div>`).join('') : '<div class="text-xs text-[var(--muted)]">No error logs in this window.</div>'}
+          </section>
+          <section class="card p-6 space-y-2">
+            <div class="font-semibold text-sm">Context</div>
+            <div class="text-xs text-gray-300 space-y-1">
+              <div>Signal: ${esc(pa.signal)}</div>
+              ${pa.services.length ? `<div>Scope: ${esc(pa.services.join(', '))}</div>` : ''}
+              ${Object.keys(inv.statusCodes || {}).length ? `<div>HTTP codes: ${Object.entries(inv.statusCodes).map(([k, v]) => `<span class="mono">${esc(k)}</span>×${v}`).join(', ')}</div>` : ''}
+              ${inv.topPaths.length ? `<div>Top endpoints: ${inv.topPaths.map(p => `<span class="mono">${esc(p.path)}</span> (${p.count})`).join(', ')}</div>` : ''}
+              ${inv.brands.length ? `<div>Brands: ${esc(inv.brands.join(', '))}</div>` : ''}
+            </div>
+            <div class="font-semibold text-sm pt-2">Other probable causes for this monitor type</div>
+            <ol class="list-decimal pl-5 text-xs text-gray-300 space-y-0.5">${[...pa.serviceHints, ...pa.probableCauses].slice(0, 5).map(c => `<li>${esc(c)}</li>`).join('')}</ol>
+          </section>
+        </div>
+
+        <section class="card p-6 space-y-2">
+          <div class="font-semibold text-sm">Latest error logs in the window</div>
+          <div class="divide-y divide-[var(--border)]">
+            ${(inv.logs || []).slice(0, 15).map(l => `
+              <details class="py-2 text-xs">
+                <summary class="cursor-pointer"><span class="text-[var(--muted)] mono">${fmt(l.timestamp)}</span> · <span class="text-blue-300">${esc(l.service)}</span>${l.response_code != null ? ` · <span class="text-rose-300">${esc(l.response_code)}</span>` : ''} · ${esc(String(l.message).slice(0, 160))}</summary>
+                <pre class="mono whitespace-pre-wrap break-all text-[11px] text-gray-400 mt-2 max-h-72 overflow-auto">${esc(String(l.message).slice(0, 4000))}</pre>
+              </details>`).join('') || '<div class="text-xs text-[var(--muted)] py-2">No logs.</div>'}
+          </div>
+        </section>`;
+    } catch (e) {
+      app.innerHTML = `<div class="card p-6 text-rose-300 text-sm">Could not build the RCA: ${esc(e.message)}</div>`;
+    }
+  }
+  load();
+</script>
+</body>
+</html>

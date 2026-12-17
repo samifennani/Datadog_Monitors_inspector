@@ -1,0 +1,1081 @@
+<!DOCTYPE html>
+<!-- CE Daily Monitor Dashboard with Timestamp History & Time-Travel Investigation -->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Monitor Inspector | Live Health &amp; Historical Time-Travel</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #0b0f19;
+      --card: #111827;
+      --border: #1f2937;
+      --foreground: #f3f4f6;
+      --muted-foreground: #9ca3af;
+      --primary: #3b82f6;
+      --primary-foreground: #ffffff;
+      --accent: #2563eb;
+    }
+    body {
+      background-color: var(--background);
+      color: var(--foreground);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    .badge-ok { background-color: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+    .badge-warn { background-color: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); }
+    .badge-crit { background-color: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); }
+    .badge-info { background-color: rgba(59, 130, 246, 0.15); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.3); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    input[type="datetime-local"]::-webkit-calendar-picker-indicator { filter: invert(0.8); cursor: pointer; }
+  </style>
+</head>
+<body class="p-4 md:p-8 antialiased">
+  <div id="app" class="max-w-7xl mx-auto space-y-6"></div>
+
+  <script>
+    let currentData = {"timestamp":null,"datadogSite":"datadoghq.eu","systemHealth":"LOADING","monitors":[],"recentTriggers":[],"findings":[],"logSamples":{},"history":{"incidents":[],"events":[],"totalEvents":0,"totalIncidents":0,"alertCount":0,"warnCount":0},"snapshots":[]};
+    let historyData = currentData.history || { incidents: [], events: [], totalEvents: 0, totalIncidents: 0, alertCount: 0, warnCount: 0 };
+    let currentUser = null;
+    let activeTab = 'tab-monitors';
+    let addMonitorInput = '';
+    let addMonitorLoading = false;
+    let addMonitorError = null;
+    let addMonitorSuccess = null;
+    let activeLogFilter = 'all';
+    let monitorStatusFilter = 'ALL'; // 'ALL' | 'OK' | 'WARNING' | 'ALERT'
+
+    // History filter & time-travel state
+    let historyDays = 7;
+    let historyViewMode = 'incidents'; // 'incidents' | 'events'
+    let historyLayerFilter = 'all';
+    let historyServiceFilter = 'all';
+    let historySeverityFilter = 'ALL'; // 'ALL' | 'OK' | 'WARNING' | 'ALERT'
+    let historyLoading = false;
+    let historyError = null;
+    let customFromValue = '';
+    let customToValue = '';
+
+    // Time-travel investigation state
+    let customInvestigateTs = new Date().toISOString().slice(0, 16);
+    let customInvestigateService = 'ce-payment';
+    let customInvestigateWindow = 20;
+    let investigationLoading = false;
+    let investigationError = null;
+    let investigationResult = null;
+
+    function esc(str) {
+      return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function fmtUtcTime(iso) {
+      if (!iso) return 'Never';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      return d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+    }
+
+    function fmtShortUtc(iso) {
+      if (!iso) return 'Never';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      return d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+    }
+
+    function stateBadgeClass(state) {
+      if (state === 'OK' || state === 'HEALTHY' || state === 'RECOVERED') return 'badge-ok';
+      if (state === 'Warn' || state === 'WARN' || state === 'WARNING' || state === 'HIGH') return 'badge-warn';
+      if (state === 'Alert' || state === 'ALERT' || state === 'CRITICAL' || state === 'ERROR' || state === 'ONGOING') return 'badge-crit';
+      return 'badge-info';
+    }
+
+    function apiBase() {
+      return window.location.protocol.startsWith('http') ? '' : 'http://localhost:8888';
+    }
+
+    function generatePostMortemString(inv) {
+      if (!inv) return '';
+      return `h3. Historical Incident Investigation (${fmtUtcTime(inv.timestamp)})
+* *Service:* ${inv.service} | *Window:* ${fmtShortUtc(inv.from)} -> ${fmtShortUtc(inv.to)} (${inv.windowMin}m lookback)
+* *Root Cause Category:* ${inv.rootCauseCategory}
+* *Diagnosis:* ${inv.diagnosis}
+* *Status Codes:* ${Object.entries(inv.statusCodes || {}).map(([k,v]) => k + ': ' + v).join(', ') || 'None'}
+* *Impacted Brands:* ${(inv.brands || []).join(', ') || 'N/A'}
+* *Top Error Signatures:*
+${(inv.topSignatures || []).map(s => `  - [${s.count}x] ${s.signature}`).join('\n') || '  - None'}
+* *Recommended Action:* ${inv.recommendedAction}
+* *Datadog Logs:* ${inv.datadogLogsUrl}`;
+    }
+
+    function normalizeStatus(raw) {
+      const s = String(raw || '').toUpperCase();
+      if (s === 'OK' || s === 'HEALTHY' || s === 'RECOVERED') return 'OK';
+      if (s === 'WARN' || s === 'WARNING' || s === 'HIGH') return 'WARNING';
+      if (s === 'ALERT' || s === 'CRITICAL' || s === 'ERROR' || s === 'ONGOING') return 'ALERT';
+      return s;
+    }
+
+    function renderHistoryTab() {
+      const baseIncidents = (historyData.incidents || []).filter(i => {
+        if (historyLayerFilter !== 'all' && i.layer !== historyLayerFilter) return false;
+        if (historyServiceFilter !== 'all' && i.service !== historyServiceFilter) return false;
+        return true;
+      });
+      const baseEvents = (historyData.events || []).filter(e => {
+        if (historyLayerFilter !== 'all' && e.layer !== historyLayerFilter) return false;
+        if (historyServiceFilter !== 'all' && e.service !== historyServiceFilter) return false;
+        return true;
+      });
+
+      const matchHistoryStatus = (item, isIncident) => {
+        if (historySeverityFilter === 'ALL') return true;
+        if (isIncident) {
+          if (historySeverityFilter === 'OK') return item.status === 'RECOVERED';
+          if (historySeverityFilter === 'WARNING') return normalizeStatus(item.peakSeverity) === 'WARNING';
+          if (historySeverityFilter === 'ALERT') return normalizeStatus(item.peakSeverity) === 'ALERT';
+          return true;
+        }
+        return normalizeStatus(item.severity) === historySeverityFilter;
+      };
+
+      const incidents = baseIncidents.filter(i => matchHistoryStatus(i, true));
+      const events = baseEvents.filter(e => matchHistoryStatus(e, false));
+
+      const statusCounts = historyViewMode === 'incidents' ? {
+        ALL: baseIncidents.length,
+        OK: baseIncidents.filter(i => i.status === 'RECOVERED').length,
+        WARNING: baseIncidents.filter(i => normalizeStatus(i.peakSeverity) === 'WARNING').length,
+        ALERT: baseIncidents.filter(i => normalizeStatus(i.peakSeverity) === 'ALERT').length
+      } : {
+        ALL: baseEvents.length,
+        OK: baseEvents.filter(e => normalizeStatus(e.severity) === 'OK').length,
+        WARNING: baseEvents.filter(e => normalizeStatus(e.severity) === 'WARNING').length,
+        ALERT: baseEvents.filter(e => normalizeStatus(e.severity) === 'ALERT').length
+      };
+
+      const uniqueServices = [...new Set([...(historyData.incidents || []).map(i => i.service), 'ce-payment', 'ce-shipping', 'ce-order'])].filter(Boolean);
+      const snapshots = (currentData.snapshots || []).filter(s => {
+        if (historySeverityFilter === 'ALL') return true;
+        return normalizeStatus(s.systemHealth) === historySeverityFilter;
+      });
+
+      return `
+      <div class="space-y-6">
+
+        <!-- Time-Travel Investigation Result Drawer (Shown when inspecting a timestamp) -->
+        ${(investigationLoading || investigationError || investigationResult) ? `
+        <div id="timeTravelPanel" class="bg-[var(--card)] border-2 border-blue-500/60 rounded-2xl p-6 shadow-2xl space-y-4">
+          <div class="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
+            <div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2.5 py-0.5 rounded-full text-xs font-bold badge-info">TIME-TRAVEL ANALYSIS</span>
+                ${investigationResult ? `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold ${investigationResult.totalSampledLogs > 0 ? 'badge-warn' : 'badge-ok'}">${esc(investigationResult.rootCauseCategory)}</span>` : ''}
+              </div>
+              <h3 class="text-base md:text-lg font-bold text-white mt-1.5">
+                ${investigationLoading ? 'Querying Datadog historical logs & running root-cause analysis...' : investigationResult ? `What happened on ${esc(investigationResult.service)} around ${fmtUtcTime(investigationResult.timestamp)}` : 'Investigation Error'}
+              </h3>
+            </div>
+            <div class="flex items-center gap-2">
+              ${investigationResult ? `
+                <button onclick="copyPostMortem()" class="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold cursor-pointer">
+                  <span id="btnCopyPM">Copy Post-Mortem</span>
+                </button>
+                <a href="${esc(investigationResult.datadogLogsUrl)}" target="_blank" rel="noopener" class="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-blue-400 text-xs font-semibold border border-gray-700">
+                  Open Exact Logs in Datadog &nearr;
+                </a>
+              ` : ''}
+              <button onclick="closeInvestigation()" class="px-2.5 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-300 text-xs font-semibold cursor-pointer">Close &times;</button>
+            </div>
+          </div>
+
+          ${investigationLoading ? `
+            <div class="p-6 text-center text-sm text-blue-300 animate-pulse">
+              Fetching logs from Datadog EU for the selected timestamp window and clustering exceptions...
+            </div>
+          ` : investigationError ? `
+            <div class="p-4 rounded-xl bg-rose-950/30 border border-rose-800/50 text-rose-300 text-xs">
+              <strong>Could not run live historical investigation:</strong> ${esc(investigationError)}<br/>
+              <span class="text-gray-400">Make sure the local server is running in VS Code via <code>npm run serve:monitors</code>.</span>
+            </div>
+          ` : `
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div class="p-4 rounded-xl bg-gray-950/80 border border-gray-800">
+                <div class="text-xs font-bold text-amber-400 uppercase tracking-wider">Automated Root Cause Diagnosis</div>
+                <p class="text-xs text-gray-200 mt-1.5 leading-relaxed">${esc(investigationResult.diagnosis)}</p>
+                <div class="text-xs text-[var(--muted-foreground)] mt-2">
+                  Inspected Window: <span class="mono text-gray-300">${fmtShortUtc(investigationResult.from)}</span> &rarr; <span class="mono text-gray-300">${fmtShortUtc(investigationResult.to)}</span>
+                </div>
+              </div>
+              <div class="p-4 rounded-xl bg-gray-950/80 border border-gray-800">
+                <div class="text-xs font-bold text-emerald-400 uppercase tracking-wider">Recommended Action</div>
+                <p class="text-xs text-gray-200 mt-1.5 leading-relaxed">${esc(investigationResult.recommendedAction)}</p>
+                <div class="flex flex-wrap gap-2 mt-3">
+                  <span class="px-2 py-0.5 rounded bg-gray-800 text-gray-200 text-xs mono">Logs sampled: ${investigationResult.totalSampledLogs}</span>
+                  ${Object.entries(investigationResult.statusCodes || {}).map(([code, cnt]) => `
+                    <span class="px-2 py-0.5 rounded ${Number(code) >= 500 || Number(code) === 0 ? 'badge-crit' : 'badge-info'} text-xs mono">HTTP ${esc(code)}: ${cnt}x</span>
+                  `).join('')}
+                  ${(investigationResult.brands || []).map(b => `
+                    <span class="px-2 py-0.5 rounded bg-purple-950 text-purple-300 border border-purple-800 text-xs font-bold">Brand: ${esc(b)}</span>
+                  `).join('')}
+                </div>
+              </div>
+            </div>
+
+            ${(investigationResult.topSignatures?.length || investigationResult.topPaths?.length) ? `
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div class="p-4 rounded-xl bg-gray-950/60 border border-gray-800">
+                <div class="text-xs font-bold text-gray-300 uppercase tracking-wider mb-2">Top Recurring Error Signatures</div>
+                <div class="space-y-1.5">
+                  ${(investigationResult.topSignatures || []).map(s => `
+                    <div class="flex items-start justify-between gap-2 text-xs bg-gray-900/70 p-2 rounded border border-gray-800/80">
+                      <span class="mono text-gray-200 break-all">${esc(s.signature)}</span>
+                      <span class="px-1.5 py-0.5 rounded badge-warn font-bold mono shrink-0">${s.count}x</span>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+              <div class="p-4 rounded-xl bg-gray-950/60 border border-gray-800">
+                <div class="text-xs font-bold text-gray-300 uppercase tracking-wider mb-2">Top Impacted Endpoints</div>
+                <div class="space-y-1.5">
+                  ${(investigationResult.topPaths || []).length ? investigationResult.topPaths.map(p => `
+                    <div class="flex items-center justify-between gap-2 text-xs bg-gray-900/70 p-2 rounded border border-gray-800/80">
+                      <span class="mono text-blue-300 break-all">${esc(p.path)}</span>
+                      <span class="px-1.5 py-0.5 rounded badge-info font-bold mono shrink-0">${p.count}x</span>
+                    </div>
+                  `).join('') : '<div class="text-xs text-gray-500">No HTTP paths extracted (application/stream exceptions).</div>'}
+                </div>
+              </div>
+            </div>
+            ` : ''}
+
+            ${(investigationResult.logs || []).length > 0 ? `
+            <details class="bg-gray-950/60 border border-gray-800 rounded-xl p-3">
+              <summary class="text-xs font-semibold text-gray-300 cursor-pointer hover:text-white">
+                View Raw Historical Logs from this Timestamp (${investigationResult.logs.length} entries)
+              </summary>
+              <div class="mt-3 max-h-80 overflow-y-auto space-y-2 pr-1">
+                ${investigationResult.logs.slice(0, 25).map(l => `
+                  <div class="p-2.5 rounded-lg bg-gray-900/80 border border-gray-800 mono text-xs">
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-gray-400 pb-1 border-b border-gray-800/60">
+                      <span class="text-amber-400 font-bold">${esc(l.service)}</span>
+                      <span>${fmtUtcTime(l.timestamp)}</span>
+                      <span class="px-1.5 py-0.5 rounded bg-gray-800 text-gray-300">Code: ${esc(l.response_code ?? 'N/A')}</span>
+                    </div>
+                    <div class="mt-1.5 text-gray-200 whitespace-pre-wrap break-all">${esc(l.message)}</div>
+                  </div>
+                `).join('')}
+              </div>
+            </details>
+            ` : ''}
+          `}
+        </div>
+        ` : ''}
+
+        <!-- Custom Timestamp Time-Travel Bar -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5">
+          <div class="flex flex-col md:flex-row md:items-end justify-between gap-4">
+            <div class="flex-1">
+              <h3 class="text-sm font-bold text-white">Jump to Any Timestamp (Custom Time-Travel)</h3>
+              <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+                Pick any past date &amp; UTC time to fetch logs and diagnose what happened at that exact moment.
+              </p>
+            </div>
+            <div class="flex flex-wrap items-end gap-2.5">
+              <div>
+                <label class="block text-xs text-[var(--muted-foreground)] mb-1">Timestamp (UTC)</label>
+                <input id="inpCustomTs" type="datetime-local" value="${esc(customInvestigateTs)}" onchange="customInvestigateTs = this.value" class="bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white mono" />
+              </div>
+              <div>
+                <label class="block text-xs text-[var(--muted-foreground)] mb-1">Service</label>
+                <select id="selCustomSvc" onchange="customInvestigateService = this.value" class="bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white">
+                  ${['all', 'ce-payment', 'ce-shipping', 'ce-order'].map(s => `<option value="${s}" ${customInvestigateService === s ? 'selected' : ''}>${s === 'all' ? 'All Core Services' : s}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs text-[var(--muted-foreground)] mb-1">Lookback</label>
+                <select id="selCustomWin" onchange="customInvestigateWindow = Number(this.value)" class="bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white">
+                  ${[15, 20, 30, 60, 120].map(w => `<option value="${w}" ${customInvestigateWindow === w ? 'selected' : ''}>${w} min</option>`).join('')}
+                </select>
+              </div>
+              <button onclick="runCustomInvestigation()" class="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition cursor-pointer">
+                Investigate Timestamp
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- History Controls & Date Range Bar -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-4">
+          <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-[var(--border)]">
+            <div>
+              <h2 class="text-lg font-bold text-white">Datadog Monitor Incident &amp; State Timeline</h2>
+              <p class="text-xs text-[var(--muted-foreground)] mt-1">
+                Showing <strong>${historyData.totalIncidents || 0} incidents</strong> (${historyData.alertCount || 0} Critical Alerts, ${historyData.warnCount || 0} Warnings) across monitors 130051572, 130054040, 130056976.
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              ${[1, 3, 7, 14, 30].map(d => `
+                <button onclick="loadHistoryRange(${d})" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${historyDays === d && !customFromValue ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'}">
+                  ${d === 1 ? '24h' : d + 'd'}
+                </button>
+              `).join('')}
+            </div>
+          </div>
+
+          <!-- Custom From/To & Filters -->
+          <div class="flex flex-wrap items-end justify-between gap-3">
+            <div class="flex flex-wrap items-end gap-2.5">
+              <div>
+                <label class="block text-xs text-[var(--muted-foreground)] mb-1">From (UTC)</label>
+                <input type="datetime-local" value="${esc(customFromValue)}" onchange="customFromValue = this.value" class="bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white mono" />
+              </div>
+              <div>
+                <label class="block text-xs text-[var(--muted-foreground)] mb-1">To (UTC)</label>
+                <input type="datetime-local" value="${esc(customToValue)}" onchange="customToValue = this.value" class="bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white mono" />
+              </div>
+              <button onclick="loadCustomHistoryRange()" class="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-white text-xs font-semibold border border-gray-700 cursor-pointer">
+                Apply Date Range
+              </button>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <select onchange="historyLayerFilter = this.value; render(currentData);" class="bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-gray-200">
+                <option value="all" ${historyLayerFilter === 'all' ? 'selected' : ''}>All Layers</option>
+                <option value="L1-INFRA" ${historyLayerFilter === 'L1-INFRA' ? 'selected' : ''}>L1 Infra (130051572)</option>
+                <option value="L2-SERVICE" ${historyLayerFilter === 'L2-SERVICE' ? 'selected' : ''}>L2 Service (130054040)</option>
+                <option value="L3-BUSINESS" ${historyLayerFilter === 'L3-BUSINESS' ? 'selected' : ''}>L3 Business (130056976)</option>
+              </select>
+
+              <select onchange="historyServiceFilter = this.value; render(currentData);" class="bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-gray-200">
+                <option value="all" ${historyServiceFilter === 'all' ? 'selected' : ''}>All Services</option>
+                ${uniqueServices.map(s => `<option value="${esc(s)}" ${historyServiceFilter === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+              </select>
+
+              <div class="inline-flex rounded-lg border border-gray-700 overflow-hidden text-xs">
+                <button onclick="historyViewMode = 'incidents'; render(currentData);" class="px-2.5 py-1.5 font-semibold cursor-pointer ${historyViewMode === 'incidents' ? 'bg-blue-600 text-white' : 'bg-gray-900 text-gray-300'}">Incidents (${incidents.length})</button>
+                <button onclick="historyViewMode = 'events'; render(currentData);" class="px-2.5 py-1.5 font-semibold cursor-pointer ${historyViewMode === 'events' ? 'bg-blue-600 text-white' : 'bg-gray-900 text-gray-300'}">All Events (${events.length})</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Status Filter Pills (OK / WARNING / ALERT) -->
+          <div class="flex flex-wrap items-center gap-2 pt-1">
+            <span class="text-xs font-semibold text-[var(--muted-foreground)] uppercase tracking-wider mr-1">Filter by Status:</span>
+            ${[
+              { key: 'ALL', label: 'All', activeCls: 'bg-blue-600 text-white border-blue-500' },
+              { key: 'OK', label: historyViewMode === 'incidents' ? 'OK / Recovered' : 'OK', activeCls: 'bg-emerald-600 text-white border-emerald-500' },
+              { key: 'WARNING', label: 'WARNING', activeCls: 'bg-amber-600 text-white border-amber-500' },
+              { key: 'ALERT', label: 'ALERT', activeCls: 'bg-rose-600 text-white border-rose-500' }
+            ].map(st => `
+              <button onclick="historySeverityFilter = '${st.key}'; render(currentData);" class="px-3 py-1 rounded-full text-xs font-bold border transition cursor-pointer ${historySeverityFilter === st.key ? st.activeCls : 'bg-gray-900 text-gray-300 border-gray-700 hover:border-gray-500'}">
+                ${st.label} (${statusCounts[st.key] ?? 0})
+              </button>
+            `).join('')}
+          </div>
+
+          ${historyLoading ? `
+            <div class="p-8 text-center text-sm text-blue-300 animate-pulse">Loading Datadog historical timeline...</div>
+          ` : historyError ? `
+            <div class="p-4 rounded-xl bg-rose-950/30 border border-rose-800/50 text-rose-300 text-xs">
+              ${esc(historyError)}
+            </div>
+          ` : historyViewMode === 'incidents' ? `
+            <div class="space-y-3 pt-2">
+              ${incidents.length === 0 ? `
+                <div class="p-6 text-center text-xs text-gray-400 bg-gray-950/60 rounded-xl border border-gray-800">
+                  No incidents matched your current filters in this time range.
+                </div>
+              ` : incidents.map(inc => `
+                <div class="p-4 rounded-xl border ${inc.peakSeverity === 'ALERT' ? 'bg-rose-950/15 border-rose-800/40' : inc.peakSeverity === 'WARN' ? 'bg-amber-950/15 border-amber-800/40' : 'bg-gray-900/50 border-gray-800'} flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                  <div class="space-y-1.5 flex-1">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="px-2 py-0.5 rounded text-xs font-bold ${stateBadgeClass(inc.peakSeverity)}">${esc(inc.peakSeverity)}</span>
+                      <span class="px-2 py-0.5 rounded text-xs font-bold ${stateBadgeClass(inc.status)}">${esc(inc.status)}</span>
+                      <span class="px-2 py-0.5 rounded text-xs font-bold mono badge-info">${esc(inc.layer)}</span>
+                      <span class="text-sm font-bold text-white mono">${esc(inc.service)}</span>
+                      <span class="text-xs text-gray-400 mono">(#${inc.monitorId})</span>
+                    </div>
+                    <div class="text-xs text-gray-300 flex flex-wrap items-center gap-3">
+                      <span><strong>Triggered:</strong> <span class="mono text-amber-200">${fmtUtcTime(inc.startTime)}</span></span>
+                      ${inc.endTime ? `<span>&bull; <strong>Recovered:</strong> <span class="mono text-emerald-300">${fmtUtcTime(inc.endTime)}</span></span>` : ''}
+                      ${inc.durationMin != null ? `<span>&bull; <strong>Duration:</strong> <span class="mono text-white">${inc.durationMin} min</span></span>` : ''}
+                    </div>
+                    ${inc.summary ? `<p class="text-xs text-[var(--muted-foreground)]">${esc(inc.summary)}</p>` : ''}
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2 shrink-0">
+                    <button onclick="investigateAt('${esc(inc.startTime)}', '${esc(inc.service)}', ${inc.monitorId}, 20)" class="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition cursor-pointer">
+                      Investigate What Happened
+                    </button>
+                    <a href="${esc(inc.monitorStatusUrl)}" target="_blank" rel="noopener" class="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-blue-300 text-xs font-semibold border border-gray-700">
+                      Datadog Graph &nearr;
+                    </a>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          ` : `
+            <div class="space-y-2 pt-2">
+              ${events.length === 0 ? `
+                <div class="p-6 text-center text-xs text-gray-400 bg-gray-950/60 rounded-xl border border-gray-800">
+                  No state transition events matched your filters.
+                </div>
+              ` : events.map(ev => `
+                <div class="p-3 rounded-lg bg-gray-950/70 border border-gray-800 flex flex-col md:flex-row md:items-center justify-between gap-2 text-xs">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="mono text-gray-400">${fmtUtcTime(ev.timestamp)}</span>
+                    <span class="px-2 py-0.5 rounded font-bold ${stateBadgeClass(ev.severity)}">${esc(ev.severity)}</span>
+                    <span class="px-2 py-0.5 rounded mono badge-info">${esc(ev.layer)}</span>
+                    <span class="font-bold text-white mono">${esc(ev.service)}</span>
+                    <span class="text-gray-400 truncate max-w-md">${esc(ev.summary)}</span>
+                  </div>
+                  <div class="flex items-center gap-2 shrink-0">
+                    <button onclick="investigateAt('${esc(ev.timestamp)}', '${esc(ev.service)}', ${ev.monitorId}, 20)" class="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer">
+                      Investigate
+                    </button>
+                    <a href="${esc(ev.monitorStatusUrl)}" target="_blank" rel="noopener" class="text-blue-400 hover:underline">Graph &nearr;</a>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          `}
+        </div>
+
+        <!-- Saved Local Daily Check Snapshots -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5">
+          <h3 class="text-sm font-bold text-white">Local Daily Audit Snapshots (${snapshots.length} saved in monitor_history.json)</h3>
+          <p class="text-xs text-[var(--muted-foreground)] mt-0.5 mb-3">
+            Automatically recorded every time you run a daily check or click Refresh Live.
+          </p>
+          <div class="space-y-2 max-h-60 overflow-y-auto">
+            ${snapshots.length === 0 ? `
+              <div class="text-xs text-gray-500">No saved snapshots yet.</div>
+            ` : snapshots.map(s => `
+              <div class="p-3 rounded-lg bg-gray-950/70 border border-gray-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div class="flex flex-wrap items-center gap-2.5">
+                  <span class="mono text-gray-300 font-semibold">${fmtUtcTime(s.timestamp)}</span>
+                  <span class="px-2 py-0.5 rounded font-bold ${stateBadgeClass(s.systemHealth)}">${esc(s.systemHealth)}</span>
+                  ${(s.monitors || []).map(m => `
+                    <span class="px-2 py-0.5 rounded bg-gray-900 border border-gray-800 mono text-gray-300">${esc(m.code)}: <strong class="${m.state === 'OK' ? 'text-emerald-400' : 'text-amber-400'}">${esc(m.state)}</strong></span>
+                  `).join('')}
+                </div>
+                <div class="flex items-center gap-3">
+                  <span class="text-gray-400">${esc(s.topFinding)}</span>
+                  <button onclick="investigateAt('${esc(s.timestamp)}', 'all', null, 30)" class="px-2.5 py-1 rounded bg-gray-800 hover:bg-gray-700 text-blue-300 font-semibold cursor-pointer">
+                    Inspect Logs
+                  </button>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+
+      </div>
+      `;
+    }
+
+    function render(data) {
+      const l1 = data.monitors.find(m => m.id === 130051572);
+      const l2 = data.monitors.find(m => m.id === 130054040);
+      const l3 = data.monitors.find(m => m.id === 130056976);
+      const l1OkCount = (l1?.groups || []).filter(g => g.status === 'OK').length;
+      const l1Total = (l1?.groups || []).length;
+      const isHealthy = data.systemHealth === 'HEALTHY' || data.systemHealth === 'OK';
+
+      const allLogs = ['ce-payment', 'ce-shipping', 'ce-order']
+        .flatMap(svc => (data.logSamples?.[svc] || []).map(l => ({ ...l, service: l.service || svc })))
+        .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+
+      const filteredLogs = activeLogFilter === 'all'
+        ? allLogs
+        : allLogs.filter(l => l.service === activeLogFilter);
+
+      // Compute status counts across all monitored service groups for Overview tab filter
+      const allMonitorGroups = (data.monitors || []).flatMap(m => m.groups || []);
+      const monStatusCounts = {
+        ALL: allMonitorGroups.length,
+        OK: allMonitorGroups.filter(g => normalizeStatus(g.status) === 'OK').length,
+        WARNING: allMonitorGroups.filter(g => normalizeStatus(g.status) === 'WARNING').length,
+        ALERT: allMonitorGroups.filter(g => normalizeStatus(g.status) === 'ALERT').length
+      };
+      const visibleMonitors = (data.monitors || []).map(m => {
+        const groups = monitorStatusFilter === 'ALL'
+          ? (m.groups || [])
+          : (m.groups || []).filter(g => normalizeStatus(g.status) === monitorStatusFilter);
+        return { ...m, filteredGroups: groups };
+      }).filter(m => monitorStatusFilter === 'ALL' || m.filteredGroups.length > 0 || normalizeStatus(m.state) === monitorStatusFilter);
+
+      const app = document.getElementById('app');
+      app.innerHTML = `
+        <!-- Top Header & Live Health Status -->
+        <header class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <div class="flex flex-wrap items-center gap-3">
+              <div class="h-3.5 w-3.5 rounded-full ${isHealthy ? 'bg-emerald-400 animate-pulse' : data.systemHealth === 'CRITICAL' ? 'bg-rose-500 animate-ping' : 'bg-amber-400 animate-ping'}"></div>
+              <h1 class="text-xl md:text-2xl font-bold tracking-tight text-[var(--foreground)]">
+                Monitor Inspector &amp; Historical Time-Travel
+              </h1>
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold ${stateBadgeClass(data.systemHealth)}">
+                STATUS: ${esc(data.systemHealth)}
+              </span>
+            </div>
+            <p class="text-[var(--muted-foreground)] text-sm mt-1">
+              Daily check &amp; historical incident investigation for monitors <span class="mono text-blue-400">130051572</span>, <span class="mono text-blue-400">130054040</span>, <span class="mono text-blue-400">130056976</span>
+            </p>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2.5">
+            <button id="btnRefresh" onclick="refreshData()" class="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition flex items-center gap-2 shadow cursor-pointer">
+              <span>Refresh Live</span>
+            </button>
+            <button onclick="switchTab('tab-history')" class="px-3.5 py-2 rounded-lg bg-indigo-900/60 hover:bg-indigo-800/70 text-indigo-200 text-xs font-semibold border border-indigo-700/60 transition flex items-center gap-2 cursor-pointer">
+              <span>History &amp; Time-Travel (${historyData.totalIncidents || 0})</span>
+            </button>
+            <a href="/alerts" class="px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold transition flex items-center gap-2 shadow cursor-pointer">
+              <span>✉ Alert Routing</span>
+            </a>
+            ${currentUser && currentUser.role === 'admin' ? `
+              <a href="/admin" class="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold transition flex items-center gap-2 shadow cursor-pointer">
+                <span>🔑 Team Tokens</span>
+              </a>
+            ` : ''}
+            ${currentUser ? `
+              <span class="px-2.5 py-1.5 rounded-lg bg-gray-900 border border-gray-800 text-xs text-gray-300">
+                ${esc(currentUser.label)} <span class="text-blue-400">(${currentUser.role === 'admin' ? 'Admin' : 'Member'})</span>
+              </span>
+              <button onclick="signOut()" class="px-3 py-2 rounded-lg bg-rose-950/70 hover:bg-rose-900/70 text-rose-200 text-xs font-semibold border border-rose-800/70 transition cursor-pointer">
+                Sign Out
+              </button>
+            ` : ''}
+          </div>
+        </header>
+
+        <!-- Quick Telemetry Strip -->
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4">
+            <div class="text-[var(--muted-foreground)] text-xs uppercase font-medium tracking-wider">Environment &amp; Region</div>
+            <div class="text-base font-bold text-white mt-1 flex items-center gap-2">
+              <span>ric-ce-prd</span>
+              <span class="text-xs px-2 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-800">${esc(data.datadogSite)}</span>
+            </div>
+            <div class="text-[var(--muted-foreground)] text-xs mt-1">Audit: ${fmtShortUtc(data.timestamp)}</div>
+          </div>
+
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4">
+            <div class="text-[var(--muted-foreground)] text-xs uppercase font-medium tracking-wider">Layer 1 (Infra / Pods)</div>
+            <div class="text-base font-bold ${l1?.state === 'OK' ? 'text-emerald-400' : 'text-rose-400'} mt-1 flex items-center gap-2">
+              <span>${esc(l1?.state || 'N/A')}</span>
+              <span class="text-xs px-2 py-0.5 rounded ${stateBadgeClass(l1?.state)}">${l1OkCount}/${l1Total} Pods OK</span>
+            </div>
+            <div class="text-[var(--muted-foreground)] text-xs mt-1">Deployments min replicas &ge; 1</div>
+          </div>
+
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4">
+            <div class="text-[var(--muted-foreground)] text-xs uppercase font-medium tracking-wider">Layer 2 (API Telemetry)</div>
+            <div class="text-base font-bold ${l2?.state === 'OK' ? 'text-emerald-400' : 'text-amber-400'} mt-1 flex items-center gap-2">
+              <span>${esc(l2?.state || 'N/A')}</span>
+              <span class="text-xs px-2 py-0.5 rounded ${stateBadgeClass(l2?.state)}">3 Core Services</span>
+            </div>
+            <div class="text-[var(--muted-foreground)] text-xs mt-1">Threshold: 30 errs / 15m</div>
+          </div>
+
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4">
+            <div class="text-[var(--muted-foreground)] text-xs uppercase font-medium tracking-wider">7d Incident History</div>
+            <div class="text-base font-bold text-white mt-1 flex items-center gap-2">
+              <span>${historyData.totalIncidents || 0} Incidents</span>
+              ${historyData.alertCount ? `<span class="text-xs px-2 py-0.5 rounded badge-crit">${historyData.alertCount} Crit</span>` : '<span class="text-xs px-2 py-0.5 rounded badge-ok">0 Crit</span>'}
+            </div>
+            <div class="text-[var(--muted-foreground)] text-xs mt-1">
+              <button onclick="switchTab('tab-history')" class="text-blue-400 hover:underline cursor-pointer">Open timestamp history &rarr;</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab Navigation -->
+        <div class="flex flex-wrap border-b border-[var(--border)] gap-2 text-sm font-medium">
+          ${[
+            { id: 'tab-monitors', label: 'Monitors Overview', count: (data.monitors || []).length },
+            { id: 'tab-history', label: 'Timestamp History & Time-Travel', count: historyData.totalIncidents || 0 },
+            { id: 'tab-investigation', label: 'Current Root Cause Analysis', count: (data.findings || []).length },
+            { id: 'tab-logs', label: 'Recent Logs (2h)', count: allLogs.length }
+          ].map(t => `
+            <button onclick="switchTab('${t.id}')" class="px-4 py-2.5 border-b-2 transition flex items-center gap-2 cursor-pointer ${activeTab === t.id ? 'border-blue-500 text-blue-400 font-semibold' : 'border-transparent text-[var(--muted-foreground)] hover:text-white'}">
+              <span>${t.label}</span>
+              ${t.count != null ? `<span class="px-1.5 py-0.5 rounded-full bg-gray-800 text-gray-300 text-xs font-bold">${t.count}</span>` : ''}
+            </button>
+          `).join('')}
+        </div>
+
+        <!-- TAB 1: MONITORS -->
+        <div class="${activeTab === 'tab-monitors' ? 'space-y-6' : 'hidden'}">
+          <!-- Add & Interpret Any Datadog Monitor Bar -->
+          <div class="bg-[var(--card)] border border-blue-900/60 rounded-xl p-5 shadow-lg space-y-3">
+            <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div>
+                <h3 class="text-sm font-bold text-white flex items-center gap-2">
+                  <span>Add &amp; Interpret Any Datadog Monitor</span>
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-bold badge-info">LIVE AI-STYLE RCA</span>
+                </h3>
+                <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+                  Paste any Datadog Monitor ID (e.g. <span class="mono text-blue-300">130054040</span>) or full monitor URL. It fetches live status, interprets the query &amp; thresholds, and generates probable root causes + triage checks.
+                </p>
+              </div>
+            </div>
+            <form onsubmit="event.preventDefault(); addCustomMonitor();" class="flex flex-col sm:flex-row gap-2.5">
+              <input
+                type="text"
+                value="${esc(addMonitorInput)}"
+                oninput="addMonitorInput = this.value"
+                placeholder="Enter Datadog Monitor ID(s) or URL (e.g. 130054040 or https://app.datadoghq.eu/monitors/...)"
+                class="flex-1 bg-gray-950 border border-gray-700 focus:border-blue-500 focus:outline-none rounded-lg px-3.5 py-2.5 text-xs mono text-gray-100"
+              />
+              <button
+                type="submit"
+                ${addMonitorLoading ? 'disabled' : ''}
+                class="px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold shadow cursor-pointer shrink-0"
+              >
+                ${addMonitorLoading ? 'Fetching & Interpreting...' : '+ Add & Interpret Monitor'}
+              </button>
+            </form>
+            ${addMonitorError ? `<div class="rounded-lg bg-rose-950/40 border border-rose-800/70 px-3 py-2 text-xs text-rose-300">${esc(addMonitorError)}</div>` : ''}
+            ${addMonitorSuccess ? `<div class="rounded-lg bg-emerald-950/40 border border-emerald-700/70 px-3 py-2 text-xs text-emerald-300">${esc(addMonitorSuccess)}</div>` : ''}
+          </div>
+
+          <!-- Overview Status Filter Pills -->
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-xs font-semibold text-[var(--muted-foreground)] uppercase tracking-wider mr-1">Filter by Status:</span>
+              ${[
+                { key: 'ALL', label: 'All', activeCls: 'bg-blue-600 text-white border-blue-500' },
+                { key: 'OK', label: 'OK', activeCls: 'bg-emerald-600 text-white border-emerald-500' },
+                { key: 'WARNING', label: 'WARNING', activeCls: 'bg-amber-600 text-white border-amber-500' },
+                { key: 'ALERT', label: 'ALERT', activeCls: 'bg-rose-600 text-white border-rose-500' }
+              ].map(st => `
+                <button onclick="monitorStatusFilter = '${st.key}'; render(currentData);" class="px-3 py-1 rounded-full text-xs font-bold border transition cursor-pointer ${monitorStatusFilter === st.key ? st.activeCls : 'bg-gray-900 text-gray-300 border-gray-700 hover:border-gray-500'}">
+                  ${st.label} (${monStatusCounts[st.key] ?? 0})
+                </button>
+              `).join('')}
+            </div>
+            <div class="text-xs text-[var(--muted-foreground)]">
+              Showing ${visibleMonitors.length} of ${(data.monitors || []).length} monitors
+            </div>
+          </div>
+
+          ${visibleMonitors.length === 0 ? `
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-8 text-center space-y-3">
+              <div class="text-sm font-semibold text-gray-200">No monitors or services currently in <span class="mono">${esc(monitorStatusFilter)}</span> status.</div>
+              <p class="text-xs text-[var(--muted-foreground)]">To inspect past ${esc(monitorStatusFilter)} incidents, check the Timestamp History tab.</p>
+              <div class="flex justify-center gap-2.5 pt-1">
+                <button onclick="monitorStatusFilter = 'ALL'; render(currentData);" class="px-3.5 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-white text-xs font-semibold cursor-pointer">Show All Monitors</button>
+                <button onclick="historySeverityFilter = '${esc(monitorStatusFilter)}'; switchTab('tab-history');" class="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer">View Past ${esc(monitorStatusFilter)} History &rarr;</button>
+              </div>
+            </div>
+          ` : visibleMonitors.map(m => `
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 shadow-sm hover:border-gray-700 transition">
+            <div class="flex flex-col md:flex-row md:items-center justify-between pb-4 border-b border-[var(--border)] gap-3">
+              <div>
+                <div class="flex flex-wrap items-center gap-2.5">
+                  <span class="px-2 py-0.5 rounded text-xs font-bold mono uppercase ${m.isCustom ? 'bg-purple-950 text-purple-300 border border-purple-700' : m.code === 'L1-INFRA' ? 'badge-info' : m.code === 'L2-SERVICE' ? 'badge-warn' : 'badge-ok'}">
+                    ${esc(m.code)}
+                  </span>
+                  ${m.isCustom ? '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-950 text-indigo-300 border border-indigo-800">CUSTOM</span>' : ''}
+                  <h2 class="text-base font-bold text-white tracking-tight">${esc(m.name)}</h2>
+                  <span class="px-2.5 py-0.5 rounded-full text-xs font-bold ${stateBadgeClass(m.state)}">
+                    ${esc(m.state)}
+                  </span>
+                </div>
+                <div class="text-xs text-[var(--muted-foreground)] mt-1 flex flex-wrap items-center gap-3">
+                  <span>Datadog ID: <strong class="text-gray-300 mono">${m.id}</strong></span>
+                  <span>&bull;</span>
+                  <span>Window: <strong class="text-gray-300">${esc(m.interpretation?.window ? 'last ' + m.interpretation.window : (m.code === 'L1-INFRA' ? 'last 5m' : m.code === 'L2-SERVICE' ? 'last 15m' : 'last 1h'))}</strong></span>
+                  ${m.interpretation?.signal ? `<span>&bull;</span><span>Signal: <strong class="text-blue-300">${esc(m.interpretation.signal)}</strong></span>` : ''}
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 self-start">
+                <a href="/rca?monitorId=${m.id}" target="_blank" rel="noopener" class="px-3 py-1.5 rounded-lg bg-indigo-900/70 hover:bg-indigo-800 text-indigo-200 text-xs font-semibold border border-indigo-700/70 transition inline-flex items-center gap-1.5">
+                  Automated RCA &rarr;
+                </a>
+                <a href="${esc(m.appUrl)}" target="_blank" rel="noopener" class="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-blue-400 text-xs font-semibold border border-gray-700 transition inline-flex items-center gap-1.5">
+                  Open in Datadog &nearr;
+                </a>
+                ${m.isCustom ? `
+                  <button onclick="removeCustomMonitor(${m.id})" class="px-2.5 py-1.5 rounded-lg bg-rose-950/70 hover:bg-rose-900 text-rose-300 text-xs font-semibold border border-rose-800/70 cursor-pointer" title="Remove this custom monitor">
+                    &times; Remove
+                  </button>
+                ` : ''}
+              </div>
+            </div>
+
+            ${m.interpretation ? `
+            <details class="mt-4 bg-gray-950/70 border border-gray-800 rounded-xl p-4" ${m.isCustom ? 'open' : ''}>
+              <summary class="text-xs font-bold text-blue-300 uppercase tracking-wider cursor-pointer hover:text-blue-200">
+                Automated Monitor Interpretation &amp; Triage Guide
+              </summary>
+              <div class="mt-3 space-y-3 text-xs">
+                <div class="text-gray-200 leading-relaxed">
+                  <strong class="text-white">What it watches:</strong> ${esc(m.interpretation.what)}
+                </div>
+                ${(m.interpretation.services || []).length ? `
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="text-[var(--muted-foreground)] font-semibold">Detected Scope:</span>
+                    ${m.interpretation.services.map(s => `<span class="px-2 py-0.5 rounded bg-blue-950/80 text-blue-300 border border-blue-800/70 mono">${esc(s)}</span>`).join('')}
+                  </div>
+                ` : ''}
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                  <div class="p-3 rounded-lg bg-gray-900/70 border border-gray-800">
+                    <div class="font-bold text-amber-400 uppercase tracking-wider text-[11px] mb-1.5">Probable Root Causes</div>
+                    <ul class="list-disc pl-4 space-y-1 text-gray-300">
+                      ${[...(m.interpretation.serviceHints || []), ...(m.interpretation.probableCauses || [])].slice(0, 5).map(c => `<li>${esc(c)}</li>`).join('')}
+                    </ul>
+                  </div>
+                  <div class="p-3 rounded-lg bg-gray-900/70 border border-gray-800">
+                    <div class="font-bold text-emerald-400 uppercase tracking-wider text-[11px] mb-1.5">Recommended First Checks</div>
+                    <ul class="list-disc pl-4 space-y-1 text-gray-300">
+                      ${(m.interpretation.firstChecks || []).slice(0, 5).map(c => `<li>${esc(c)}</li>`).join('')}
+                    </ul>
+                  </div>
+                </div>
+              </div>
+            </details>
+            ` : ''}
+
+            <div class="mt-4">
+              <div class="text-xs font-semibold text-[var(--muted-foreground)] uppercase tracking-wider mb-2.5">
+                Monitored Services &amp; Deployment Groups (${(m.filteredGroups || []).length}${monitorStatusFilter !== 'ALL' ? ' matching ' + monitorStatusFilter : ''}):
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-2.5">
+                ${(m.filteredGroups || []).map(g => `
+                <div class="p-3 rounded-lg border ${g.status === 'OK' ? 'bg-gray-900/60 border-gray-800' : 'bg-amber-950/30 border-amber-800/60'} flex flex-col justify-between">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs font-bold text-gray-200 mono truncate">${esc(g.group)}</span>
+                    <span class="text-xs px-1.5 py-0.5 rounded font-semibold ${stateBadgeClass(g.status)}">
+                      ${esc(g.status)}
+                    </span>
+                  </div>
+                  <div class="text-xs text-[var(--muted-foreground)] mt-2 flex items-center justify-between gap-2">
+                    <span>Last trigger:</span>
+                    ${g.last_triggered_ts ? `
+                      <button onclick="jumpToTrigger('${esc(g.last_triggered_ts)}', '${esc(g.group)}', ${m.id})" title="Click to investigate what happened at this timestamp" class="text-amber-300 hover:text-amber-200 underline font-medium truncate cursor-pointer">
+                        ${new Date(g.last_triggered_ts).toISOString().slice(5, 16).replace('T', ' ')}Z
+                      </button>
+                    ` : '<span class="text-gray-500">Never</span>'}
+                  </div>
+                </div>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="mt-4 pt-3 border-t border-[var(--border)] text-xs text-[var(--muted-foreground)]">
+              <details class="cursor-pointer">
+                <summary class="hover:text-gray-200 transition font-medium">View Metric / Formula Query &amp; Thresholds</summary>
+                <div class="mt-2 p-3 bg-gray-950 rounded-lg mono text-xs text-gray-300 overflow-x-auto border border-gray-800">${esc(m.query)}</div>
+                <div class="mt-2 text-xs text-gray-400">
+                  Thresholds: <span class="mono text-amber-300">Warning: ${m.thresholds?.warning ?? 'N/A'}</span> &bull; <span class="mono text-rose-300">Critical: ${m.thresholds?.critical ?? 'N/A'}</span>
+                </div>
+              </details>
+            </div>
+          </div>
+          `).join('')}
+        </div>
+
+        <!-- TAB 2: TIMESTAMP HISTORY & TIME-TRAVEL -->
+        <div class="${activeTab === 'tab-history' ? '' : 'hidden'}">
+          ${renderHistoryTab()}
+        </div>
+
+        <!-- TAB 3: CURRENT INVESTIGATION -->
+        <div class="${activeTab === 'tab-investigation' ? 'space-y-6' : 'hidden'}">
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-6">
+            <div class="pb-4 border-b border-[var(--border)]">
+              <h2 class="text-lg font-bold text-white">Automated Multi-Layer Correlation &amp; Root Cause Analysis</h2>
+              <p class="text-xs text-[var(--muted-foreground)] mt-1">
+                Cross-evaluates Infrastructure (L1) &rarr; API Telemetry (L2) &rarr; Business Conversion SLA (L3).
+              </p>
+            </div>
+            <div class="mt-5 space-y-4">
+              ${(data.findings || []).map(f => `
+              <div class="p-4 rounded-xl border ${f.severity === 'CRITICAL' ? 'bg-rose-950/20 border-rose-800/50' : f.severity === 'HIGH' ? 'bg-amber-950/20 border-amber-800/50' : 'bg-gray-900/60 border-gray-800'}">
+                <div class="flex items-center gap-2.5">
+                  <span class="px-2 py-0.5 rounded text-xs font-bold ${stateBadgeClass(f.severity)}">${esc(f.severity)}</span>
+                  <h3 class="font-bold text-sm text-white">${esc(f.title)}</h3>
+                </div>
+                <div class="text-xs text-[var(--muted-foreground)] mt-1.5">
+                  Affected Service: <strong class="text-blue-300 mono">${esc(f.service)}</strong>
+                </div>
+                <p class="text-xs text-gray-300 mt-2 leading-relaxed">${esc(f.description)}</p>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-4 pt-3 border-t border-[var(--border)]">
+                  <div class="bg-gray-950/60 p-3 rounded-lg border border-gray-800/80">
+                    <div class="text-xs font-bold text-amber-400 uppercase tracking-wider">Probable Root Cause</div>
+                    <div class="text-xs text-gray-300 mt-1">${esc(f.rootCause)}</div>
+                  </div>
+                  <div class="bg-gray-950/60 p-3 rounded-lg border border-gray-800/80">
+                    <div class="text-xs font-bold text-emerald-400 uppercase tracking-wider">Recommended Triage Action</div>
+                    <div class="text-xs text-gray-300 mt-1">${esc(f.recommendedAction)}</div>
+                  </div>
+                </div>
+              </div>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: RECENT LOGS -->
+        <div class="${activeTab === 'tab-logs' ? 'space-y-6' : 'hidden'}">
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-6">
+            <div class="flex flex-col md:flex-row md:items-center justify-between pb-4 border-b border-[var(--border)] gap-3">
+              <div>
+                <h2 class="text-lg font-bold text-white">Recent Error Telemetry &amp; Exception Logs (Last 2h)</h2>
+                <p class="text-xs text-[var(--muted-foreground)] mt-1">
+                  For older logs from any past date, use the <strong>Timestamp History &amp; Time-Travel</strong> tab.
+                </p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                ${['all', 'ce-payment', 'ce-shipping', 'ce-order'].map(svc => `
+                  <button onclick="setLogFilter('${svc}')" class="px-2.5 py-1 rounded text-xs font-semibold cursor-pointer ${activeLogFilter === svc ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'}">
+                    ${svc === 'all' ? 'All (' + allLogs.length + ')' : svc}
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+            <div class="mt-4 space-y-2.5">
+              ${filteredLogs.length === 0 ? `
+                <div class="text-xs text-gray-400 p-4 text-center">No recent error logs sampled for this filter.</div>
+              ` : filteredLogs.map(log => `
+                <div class="p-3 rounded-lg bg-gray-950 border border-gray-800 font-mono text-xs hover:border-gray-700 transition">
+                  <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-400 pb-1.5 border-b border-gray-800/60">
+                    <span class="text-amber-400 font-bold">${esc(log.service)}</span>
+                    <span>${fmtUtcTime(log.timestamp)}</span>
+                    <span class="px-1.5 py-0.5 rounded ${log.response_code >= 500 ? 'bg-rose-950 text-rose-300' : 'bg-gray-800 text-gray-300'}">
+                      Code: ${esc(log.response_code || 'N/A')}
+                    </span>
+                  </div>
+                  <div class="mt-2 text-gray-200 text-xs overflow-x-auto whitespace-pre-wrap">${esc(log.message)}</div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function switchTab(tabId) {
+      activeTab = tabId;
+      render(currentData);
+    }
+
+    function setLogFilter(svc) {
+      activeLogFilter = svc;
+      render(currentData);
+    }
+
+    function closeInvestigation() {
+      investigationResult = null;
+      investigationError = null;
+      investigationLoading = false;
+      render(currentData);
+    }
+
+    function jumpToTrigger(ts, service, monitorId) {
+      activeTab = 'tab-history';
+      investigateAt(ts, service, monitorId, 20);
+    }
+
+    async function loadHistoryRange(days) {
+      historyDays = days;
+      customFromValue = '';
+      customToValue = '';
+      historyLoading = true;
+      historyError = null;
+      render(currentData);
+      try {
+        const res = await fetch(`${apiBase()}/api/history?days=${days}`);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        historyData = await res.json();
+      } catch (err) {
+        historyError = 'Could not load Datadog history (' + err.message + '). Ensure server is running via npm run serve:monitors.';
+      } finally {
+        historyLoading = false;
+        render(currentData);
+      }
+    }
+
+    async function loadCustomHistoryRange() {
+      if (!customFromValue || !customToValue) {
+        historyError = 'Please choose both From and To dates.';
+        render(currentData);
+        return;
+      }
+      historyLoading = true;
+      historyError = null;
+      render(currentData);
+      try {
+        const fromIso = new Date(customFromValue + 'Z').toISOString();
+        const toIso = new Date(customToValue + 'Z').toISOString();
+        const res = await fetch(`${apiBase()}/api/history?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}`);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        historyData = await res.json();
+      } catch (err) {
+        historyError = 'Could not load custom date range (' + err.message + '). Ensure server is running via npm run serve:monitors.';
+      } finally {
+        historyLoading = false;
+        render(currentData);
+      }
+    }
+
+    async function investigateAt(timestampIso, service, monitorId, windowMin = 20) {
+      investigationLoading = true;
+      investigationError = null;
+      investigationResult = null;
+      render(currentData);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      try {
+        const params = new URLSearchParams({
+          timestamp: timestampIso,
+          service: service || 'all',
+          windowMin: String(windowMin || 20)
+        });
+        if (monitorId) params.set('monitorId', String(monitorId));
+        const res = await fetch(`${apiBase()}/api/investigate?${params.toString()}`);
+        if (!res.ok) {
+          const t = await res.text();
+          throw new Error(`HTTP ${res.status}: ${t}`);
+        }
+        investigationResult = await res.json();
+      } catch (err) {
+        investigationError = err.message;
+      } finally {
+        investigationLoading = false;
+        render(currentData);
+      }
+    }
+
+    function runCustomInvestigation() {
+      const tsVal = customInvestigateTs || new Date().toISOString().slice(0, 16);
+      const iso = tsVal.endsWith('Z') ? tsVal : tsVal + ':00.000Z';
+      investigateAt(iso, customInvestigateService, null, customInvestigateWindow);
+    }
+
+    function copyPostMortem() {
+      const text = generatePostMortemString(investigationResult);
+      navigator.clipboard.writeText(text).then(() => {
+        const btn = document.getElementById('btnCopyPM');
+        if (btn) btn.innerText = 'Copied!';
+        setTimeout(() => { if (btn) btn.innerText = 'Copy Post-Mortem'; }, 2000);
+      });
+    }
+
+    async function refreshData() {
+      const btn = document.getElementById('btnRefresh');
+      if (btn) btn.querySelector('span').innerText = 'Refreshing...';
+      try {
+        const res = await fetch(apiBase() + '/api/refresh');
+        if (res.ok) {
+          currentData = await res.json();
+          if (currentData.history) historyData = currentData.history;
+          render(currentData);
+          return;
+        }
+      } catch (e) {
+        console.warn('Live API not reachable; showing embedded snapshot.', e);
+      }
+      render(currentData);
+    }
+
+    async function addCustomMonitor() {
+      const val = String(addMonitorInput || '').trim();
+      if (!val) {
+        addMonitorError = 'Please enter a Datadog Monitor ID or URL.';
+        render(currentData);
+        return;
+      }
+      addMonitorLoading = true;
+      addMonitorError = null;
+      addMonitorSuccess = null;
+      render(currentData);
+      try {
+        const res = await fetch(`${apiBase()}/api/monitors/add`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ input: val })
+        });
+        if (res.status === 401) { window.location.replace('/login'); return; }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not add monitor');
+        if (data.report) {
+          currentData = data.report;
+          if (data.report.history) historyData = data.report.history;
+        }
+        const names = (data.added || []).map(a => `#${a.id} (${a.name})`).join(', ');
+        addMonitorSuccess = `Added & interpreted: ${names}`;
+        addMonitorInput = '';
+      } catch (err) {
+        addMonitorError = err.message;
+      } finally {
+        addMonitorLoading = false;
+        render(currentData);
+      }
+    }
+
+    async function removeCustomMonitor(id) {
+      if (!confirm(`Remove custom monitor #${id} from this dashboard?`)) return;
+      try {
+        const res = await fetch(`${apiBase()}/api/monitors/remove`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id })
+        });
+        if (res.status === 401) { window.location.replace('/login'); return; }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not remove monitor');
+        if (data.report) {
+          currentData = data.report;
+          if (data.report.history) historyData = data.report.history;
+        }
+        addMonitorSuccess = `Removed custom monitor #${id}.`;
+        addMonitorError = null;
+        render(currentData);
+      } catch (err) {
+        addMonitorError = err.message;
+        render(currentData);
+      }
+    }
+
+    async function signOut() {
+      try { await fetch('/api/auth/logout', { method: 'POST' }); } catch {}
+      window.location.replace('/login');
+    }
+
+    render(currentData);
+    if (window.location.protocol.startsWith('http')) {
+      fetch('/api/auth/me')
+        .then(r => r.ok ? r.json() : null)
+        .then(me => {
+          if (me && me.authenticated) {
+            currentUser = me;
+            render(currentData);
+          } else if (me && me.authenticated === false) {
+            window.location.replace('/login?next=' + encodeURIComponent(window.location.pathname + window.location.search));
+          }
+        })
+        .catch(() => {});
+
+      fetch('/api/status')
+        .then(r => {
+          if (r.status === 401) { window.location.replace('/login'); return null; }
+          return r.ok ? r.json() : null;
+        })
+        .then(live => {
+          if (live && live.monitors) {
+            currentData = live;
+            if (live.history) historyData = live.history;
+            render(currentData);
+          }
+        })
+        .catch(() => {});
+    }
+  </script>
+</body>
+</html>

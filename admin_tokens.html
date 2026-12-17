@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Monitor Inspector | Admin &amp; Team Access Tokens</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #0b0f19;
+      --card: #111827;
+      --border: #1f2937;
+      --foreground: #f3f4f6;
+      --muted: #9ca3af;
+    }
+    body {
+      background-color: var(--background);
+      color: var(--foreground);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 1rem; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .field { background: #0b1220; border: 1px solid #263244; border-radius: .6rem; color: #e5e7eb; }
+    .field:focus { outline: none; border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59, 130, 246, .2); }
+    .badge-ok { background: rgba(16, 185, 129, .15); color: #34d399; border: 1px solid rgba(16, 185, 129, .3); }
+    .badge-warn { background: rgba(245, 158, 11, .15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, .3); }
+    .badge-crit { background: rgba(239, 68, 68, .15); color: #f87171; border: 1px solid rgba(239, 68, 68, .3); }
+    .badge-info { background: rgba(59, 130, 246, .15); color: #60a5fa; border: 1px solid rgba(59, 130, 246, .3); }
+  </style>
+</head>
+<body class="p-4 md:p-8 antialiased">
+  <div class="max-w-5xl mx-auto space-y-6">
+    <header class="card p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div>
+        <div class="flex items-center gap-2.5">
+          <span class="px-2.5 py-0.5 rounded-full text-xs font-bold badge-info">ADMIN CONSOLE</span>
+          <h1 class="text-xl md:text-2xl font-bold tracking-tight">Team Access Tokens</h1>
+        </div>
+        <p class="text-sm text-[var(--muted)] mt-1">
+          Generate personal access tokens for teammates, control expiration dates, and revoke access at any time.
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <span id="whoami" class="px-3 py-1.5 rounded-lg bg-gray-900 border border-gray-800 text-xs text-gray-300"></span>
+        <a href="/" class="px-3.5 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-semibold border border-gray-700">&larr; Monitor Inspector</a>
+        <button onclick="signOut()" class="px-3.5 py-2 rounded-lg bg-rose-950/70 hover:bg-rose-900/70 text-rose-200 text-xs font-semibold border border-rose-800/70 cursor-pointer">Sign Out</button>
+      </div>
+    </header>
+
+    <!-- Generate New Token -->
+    <section class="card p-6 space-y-4">
+      <div>
+        <h2 class="text-base font-bold text-white">Generate Token for Team Member</h2>
+        <p class="text-xs text-[var(--muted)] mt-0.5">
+          Each token is shown only once at creation time. Only its cryptographic hash is stored on disk.
+        </p>
+      </div>
+
+      <form id="createForm" class="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+        <div class="md:col-span-2">
+          <label class="block text-xs font-medium text-[var(--muted)] mb-1">Teammate Name / Label</label>
+          <input id="labelInput" type="text" required placeholder="e.g. Sarah L. – Checkout On-Call" class="field w-full px-3 py-2.5 text-sm" />
+        </div>
+        <div>
+          <label class="block text-xs font-medium text-[var(--muted)] mb-1">Role</label>
+          <select id="roleInput" class="field w-full px-3 py-2.5 text-sm">
+            <option value="member" selected>Team Member</option>
+            <option value="admin">Admin (can manage tokens)</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs font-medium text-[var(--muted)] mb-1">Expires In</label>
+          <select id="expiryInput" class="field w-full px-3 py-2.5 text-sm">
+            <option value="7">7 days</option>
+            <option value="30" selected>30 days</option>
+            <option value="90">90 days</option>
+            <option value="365">1 year</option>
+            <option value="0">Never</option>
+          </select>
+        </div>
+        <div class="md:col-span-4 flex items-center gap-3 pt-1">
+          <button id="btnGenerate" type="submit" class="px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow cursor-pointer">
+            + Generate Access Token
+          </button>
+          <span id="createStatus" class="text-xs text-[var(--muted)]"></span>
+        </div>
+      </form>
+
+      <!-- One-Time Token Reveal Banner -->
+      <div id="newTokenBanner" class="hidden rounded-xl bg-emerald-950/35 border border-emerald-700/70 p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="text-xs font-bold text-emerald-300 uppercase tracking-wider">
+            Token Created &mdash; Copy Now (Will Not Be Shown Again)
+          </div>
+          <button onclick="document.getElementById('newTokenBanner').classList.add('hidden')" class="text-xs text-gray-400 hover:text-white cursor-pointer">Dismiss &times;</button>
+        </div>
+        <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+          <code id="generatedTokenValue" class="mono flex-1 bg-gray-950 border border-gray-800 rounded-lg px-3 py-2.5 text-xs text-emerald-300 break-all select-all"></code>
+          <button onclick="copyGeneratedToken()" id="btnCopyTok" class="px-3.5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shrink-0 cursor-pointer">
+            Copy Token
+          </button>
+          <button onclick="copyInviteMessage()" id="btnCopyInvite" class="px-3.5 py-2.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-semibold border border-gray-700 shrink-0 cursor-pointer">
+            Copy Share Message
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Token List -->
+    <section class="card p-6 space-y-4">
+      <div class="flex items-center justify-between">
+        <div>
+          <h2 class="text-base font-bold text-white">Issued Access Tokens</h2>
+          <p class="text-xs text-[var(--muted)] mt-0.5">Revoking a token immediately invalidates any active browser session using it.</p>
+        </div>
+        <button onclick="loadTokens()" class="text-xs text-blue-400 hover:underline cursor-pointer">Refresh List</button>
+      </div>
+      <div id="tokenTableWrap" class="overflow-x-auto">
+        <div class="text-xs text-[var(--muted)] py-4">Loading tokens...</div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    const fmtDate = iso => iso ? new Date(iso).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : 'Never';
+    let currentUser = null;
+    let lastGenerated = null;
+
+    async function init() {
+      const meRes = await fetch('/api/auth/me');
+      if (!meRes.ok) { window.location.replace('/login?next=/admin'); return; }
+      const me = await meRes.json();
+      if (!me.authenticated) { window.location.replace('/login?next=/admin'); return; }
+      if (me.role !== 'admin') {
+        document.body.innerHTML = '<div class="max-w-lg mx-auto mt-20 card p-8 text-center space-y-3"><h1 class="text-xl font-bold text-rose-400">Admin Access Required</h1><p class="text-sm text-gray-300">Your token does not have administrator privileges.</p><a href="/" class="inline-block px-4 py-2 rounded-lg bg-blue-600 text-white text-xs font-semibold">Back to Monitor Inspector</a></div>';
+        return;
+      }
+      currentUser = me;
+      document.getElementById('whoami').innerHTML = `Signed in as <strong class="text-white">${esc(me.label)}</strong> <span class="text-blue-400">(Admin)</span>`;
+      loadTokens();
+    }
+
+    async function loadTokens() {
+      const wrap = document.getElementById('tokenTableWrap');
+      try {
+        const res = await fetch('/api/admin/tokens');
+        if (res.status === 401) { window.location.replace('/login?next=/admin'); return; }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to load tokens');
+        const rows = data.tokens || [];
+        if (!rows.length) {
+          wrap.innerHTML = '<div class="text-xs text-[var(--muted)] py-4">No tokens found.</div>';
+          return;
+        }
+        wrap.innerHTML = `
+          <table class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted)] uppercase tracking-wider text-[11px]">
+                <th class="py-2.5 pr-3">Label</th>
+                <th class="py-2.5 px-3">Role</th>
+                <th class="py-2.5 px-3">Prefix</th>
+                <th class="py-2.5 px-3">Status</th>
+                <th class="py-2.5 px-3">Expires</th>
+                <th class="py-2.5 px-3">Last Used</th>
+                <th class="py-2.5 pl-3 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[var(--border)]">
+              ${rows.map(t => {
+                const isSelf = currentUser && t.id === currentUser.id;
+                const statusCls = t.status === 'ACTIVE' ? 'badge-ok' : t.status === 'EXPIRED' ? 'badge-warn' : 'badge-crit';
+                return `
+                  <tr class="hover:bg-gray-900/40">
+                    <td class="py-3 pr-3 font-semibold text-gray-100">
+                      ${esc(t.label)}
+                      ${isSelf ? '<span class="ml-1.5 px-1.5 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-800 text-[10px]">YOU</span>' : ''}
+                    </td>
+                    <td class="py-3 px-3">
+                      <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold ${t.role === 'admin' ? 'badge-info' : 'bg-gray-800 text-gray-300 border border-gray-700'}">
+                        ${t.role === 'admin' ? 'Admin' : 'Member'}
+                      </span>
+                    </td>
+                    <td class="py-3 px-3 mono text-gray-400">${esc(t.prefix)}</td>
+                    <td class="py-3 px-3">
+                      <span class="px-2 py-0.5 rounded-full text-[11px] font-bold ${statusCls}">${esc(t.status)}</span>
+                    </td>
+                    <td class="py-3 px-3 mono text-gray-400">${fmtDate(t.expiresAt)}</td>
+                    <td class="py-3 px-3 mono text-gray-400">${fmtDate(t.lastUsedAt)}</td>
+                    <td class="py-3 pl-3 text-right">
+                      ${isSelf ? '<span class="text-gray-500">Current session</span>' : t.revoked ? `
+                        <button onclick="deleteToken('${esc(t.id)}')" class="px-2.5 py-1 rounded bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 cursor-pointer">Delete</button>
+                      ` : `
+                        <button onclick="revokeToken('${esc(t.id)}', '${esc(t.label)}')" class="px-2.5 py-1 rounded bg-rose-950/70 hover:bg-rose-900 text-rose-300 border border-rose-800/70 cursor-pointer">Revoke</button>
+                      `}
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>`;
+      } catch (err) {
+        wrap.innerHTML = `<div class="text-xs text-rose-300 py-4">${esc(err.message)}</div>`;
+      }
+    }
+
+    document.getElementById('createForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const label = document.getElementById('labelInput').value.trim();
+      const role = document.getElementById('roleInput').value;
+      const expiresInDays = Number(document.getElementById('expiryInput').value);
+      const status = document.getElementById('createStatus');
+      status.textContent = 'Generating...';
+      try {
+        const res = await fetch('/api/admin/tokens', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ label, role, expiresInDays })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not create token');
+        lastGenerated = { token: data.token, label: data.record.label, expiresAt: data.record.expiresAt };
+        document.getElementById('generatedTokenValue').textContent = data.token;
+        document.getElementById('newTokenBanner').classList.remove('hidden');
+        document.getElementById('labelInput').value = '';
+        status.textContent = `Created token for ${data.record.label}.`;
+        loadTokens();
+      } catch (err) {
+        status.textContent = 'Error: ' + err.message;
+      }
+    });
+
+    function copyGeneratedToken() {
+      if (!lastGenerated) return;
+      navigator.clipboard.writeText(lastGenerated.token).then(() => {
+        const b = document.getElementById('btnCopyTok');
+        b.textContent = 'Copied!';
+        setTimeout(() => { b.textContent = 'Copy Token'; }, 2000);
+      });
+    }
+
+    function copyInviteMessage() {
+      if (!lastGenerated) return;
+      const msg = [
+        `Monitor Inspector Access (${lastGenerated.label})`,
+        `URL: ${window.location.origin}`,
+        `Access Token: ${lastGenerated.token}`,
+        `Expires: ${lastGenerated.expiresAt ? fmtDate(lastGenerated.expiresAt) : 'Never'}`,
+        ``,
+        `How to open: Double-click Launch_Monitor_Inspector.bat (or open ${window.location.origin}) and sign in with the token above.`
+      ].join('\n');
+      navigator.clipboard.writeText(msg).then(() => {
+        const b = document.getElementById('btnCopyInvite');
+        b.textContent = 'Copied!';
+        setTimeout(() => { b.textContent = 'Copy Share Message'; }, 2000);
+      });
+    }
+
+    async function revokeToken(id, label) {
+      if (!confirm(`Revoke access token for "${label}"? They will be signed out immediately.`)) return;
+      const res = await fetch('/api/admin/tokens/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id })
+      });
+      const data = await res.json();
+      if (!res.ok) alert(data.error || 'Failed to revoke');
+      loadTokens();
+    }
+
+    async function deleteToken(id) {
+      const res = await fetch('/api/admin/tokens/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id })
+      });
+      const data = await res.json();
+      if (!res.ok) alert(data.error || 'Failed to delete');
+      loadTokens();
+    }
+
+    async function signOut() {
+      await fetch('/api/auth/logout', { method: 'POST' });
+      window.location.replace('/login');
+    }
+
+    init();
+  </script>
+</body>
+</html>

@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Monitor Inspector | Alert Routing</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root { --background:#0b0f19; --card:#111827; --border:#1f2937; --foreground:#f3f4f6; --muted:#9ca3af; }
+    body { background:var(--background); color:var(--foreground); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:1rem; }
+    .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+    .badge-ok { background:rgba(16,185,129,.15); color:#34d399; border:1px solid rgba(16,185,129,.3); }
+    .badge-warn { background:rgba(245,158,11,.15); color:#fbbf24; border:1px solid rgba(245,158,11,.3); }
+    .badge-crit { background:rgba(239,68,68,.15); color:#f87171; border:1px solid rgba(239,68,68,.3); }
+    .badge-info { background:rgba(59,130,246,.15); color:#60a5fa; border:1px solid rgba(59,130,246,.3); }
+    .field { background:#0b1220; border:1px solid #263244; border-radius:.6rem; color:#e5e7eb; }
+    .field:focus { outline:none; border-color:#3b82f6; box-shadow:0 0 0 3px rgba(59,130,246,.2); }
+    .step-num { width:1.6rem; height:1.6rem; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; font-size:.75rem; font-weight:700; background:#1e3a8a; color:#bfdbfe; }
+    .email-paper { background:#ffffff; color:#1f2937; border-radius:.75rem; }
+    .email-paper a { color:#2563eb; text-decoration:underline; }
+    .email-paper h4 { font-weight:700; margin-top:.9rem; margin-bottom:.25rem; color:#111827; }
+    .email-paper ol { list-style:decimal; padding-left:1.3rem; }
+    .email-paper ul { list-style:disc; padding-left:1.3rem; }
+    .email-paper li { margin:.15rem 0; }
+    .email-paper code { background:#f3f4f6; padding:0 .25rem; border-radius:.25rem; font-size:.85em; }
+    .chip { display:inline-flex; align-items:center; gap:.35rem; padding:.2rem .55rem; border-radius:999px; font-size:.75rem; background:#172554; color:#bfdbfe; border:1px solid #1e40af; }
+    .chip.bad { background:#450a0a; color:#fecaca; border-color:#991b1b; }
+    .tab-on { background:#1d4ed8; color:#fff; }
+    .spinner { width:14px; height:14px; border:2px solid rgba(255,255,255,.35); border-top-color:#fff; border-radius:999px; animation:spin .8s linear infinite; display:inline-block; }
+    @keyframes spin { to { transform:rotate(360deg); } }
+  </style>
+</head>
+<body class="p-4 md:p-8 antialiased">
+<div class="max-w-6xl mx-auto space-y-6">
+
+  <header class="card p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+    <div>
+      <h1 class="text-xl md:text-2xl font-bold tracking-tight">Alert Routing</h1>
+      <p class="text-sm text-[var(--muted)] mt-1">Paste any Datadog monitor or dashboard link, add the people to notify, and Datadog will email them each alert with a pre-analysis and probable root cause.</p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <a href="/admin" id="adminLink" class="hidden px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold">🔑 Team Tokens</a>
+      <a href="/" class="px-3.5 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-semibold border border-gray-700">← Back to Monitor Inspector</a>
+      <button onclick="signOut()" class="px-3.5 py-2 rounded-lg bg-rose-950/70 hover:bg-rose-900/70 text-rose-200 text-xs font-semibold border border-rose-800/70 cursor-pointer">Sign Out</button>
+    </div>
+  </header>
+
+  <!-- STEP 1 -->
+  <section class="card p-6 space-y-4">
+    <div class="flex items-center gap-3"><span class="step-num">1</span><h2 class="font-semibold">What should be watched?</h2></div>
+    <p class="text-xs text-[var(--muted)]">One link per line. Accepted: monitor links (<span class="mono">/monitors/123</span>), dashboard links (every monitor widget on it is included), monitor search links (<span class="mono">/monitors/manage?q=…</span>) or plain monitor IDs. Any other link (runbook, Confluence, Jira) is added to the email as a reference.</p>
+    <textarea id="links" rows="4" class="field w-full p-3 mono text-xs" placeholder="https://app.datadoghq.eu/monitors/130054040&#10;https://app.datadoghq.eu/dashboard/abc-def-ghi/my-dashboard&#10;https://confluence.richemont.com/display/CE/Runbook"></textarea>
+    <div class="flex items-center gap-3">
+      <button id="btnResolve" onclick="resolveLinks()" class="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-2">Find monitors</button>
+      <span id="resolveStatus" class="text-xs text-[var(--muted)]"></span>
+    </div>
+    <div id="resolveResult" class="space-y-3"></div>
+  </section>
+
+  <!-- STEP 2 -->
+  <section class="card p-6 space-y-4">
+    <div class="flex items-center gap-3"><span class="step-num">2</span><h2 class="font-semibold">Who should be notified?</h2></div>
+    <div>
+      <label class="text-xs font-medium text-[var(--muted)]">Email addresses (paste a list, separated by comma, semicolon, space or new line)</label>
+      <textarea id="emails" rows="2" oninput="renderChips()" class="field w-full p-3 text-sm mt-1" placeholder="jane.doe@richemont.com; john.smith@richemont.com"></textarea>
+      <div id="chips" class="flex flex-wrap gap-1.5 mt-2"></div>
+    </div>
+    <div class="grid md:grid-cols-2 gap-4">
+      <div>
+        <label class="text-xs font-medium text-[var(--muted)]">Send an email when the monitor is…</label>
+        <div class="flex flex-wrap gap-3 mt-2 text-sm">
+          <label class="flex items-center gap-1.5"><input type="checkbox" class="notify" value="alert" checked> 🔴 Alert</label>
+          <label class="flex items-center gap-1.5"><input type="checkbox" class="notify" value="warning" checked> 🟠 Warning</label>
+          <label class="flex items-center gap-1.5"><input type="checkbox" class="notify" value="recovery" checked> 🟢 Recovered</label>
+          <label class="flex items-center gap-1.5"><input type="checkbox" class="notify" value="no_data" checked> ⚪ No data</label>
+        </div>
+      </div>
+      <div>
+        <label class="text-xs font-medium text-[var(--muted)]">Routing name</label>
+        <input id="rname" class="field w-full p-2.5 text-sm mt-1" placeholder="e.g. CE Payment – On-call team">
+      </div>
+    </div>
+    <details class="text-sm">
+      <summary class="cursor-pointer text-xs font-medium text-blue-300">Options (team note, RCA link)</summary>
+      <div class="grid md:grid-cols-2 gap-4 mt-3">
+        <div>
+          <label class="text-xs font-medium text-[var(--muted)]">Team note added to every email (optional)</label>
+          <textarea id="note" rows="2" class="field w-full p-2.5 text-sm mt-1" placeholder="e.g. Out of hours, call the CE on-call: +41 …"></textarea>
+        </div>
+        <div>
+          <label class="text-xs font-medium text-[var(--muted)]">Public URL of this Inspector (optional)</label>
+          <input id="inspectorUrl" class="field w-full p-2.5 text-sm mt-1 mono" placeholder="https://ce-inspector.internal.richemont.com">
+          <p class="text-[11px] text-[var(--muted)] mt-1">If set, each email gets an “Automated RCA for this exact moment” link. Leave it empty while the tool only runs on your laptop (localhost links do not work for other people).</p>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <!-- STEP 3 -->
+  <section class="card p-6 space-y-4">
+    <div class="flex items-center justify-between gap-3 flex-wrap">
+      <div class="flex items-center gap-3"><span class="step-num">3</span><h2 class="font-semibold">Preview the email and activate</h2></div>
+      <div class="flex items-center gap-2">
+        <button id="btnPreview" onclick="doPreview()" class="px-4 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-100 text-xs font-semibold border border-gray-700 flex items-center gap-2">Preview email</button>
+        <button id="btnApply" onclick="doApply()" disabled class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-2">Activate alerts</button>
+      </div>
+    </div>
+    <div id="previewArea" class="text-sm text-[var(--muted)]">Find monitors and add at least one email, then click <b>Preview email</b>.</div>
+  </section>
+
+  <!-- ACTIVE -->
+  <section class="card p-6 space-y-4">
+    <div class="flex items-center justify-between"><h2 class="font-semibold">Active alert routings</h2><button onclick="loadRoutings()" class="text-xs text-blue-300 hover:underline">Reload</button></div>
+    <div id="routings" class="space-y-3 text-sm"></div>
+  </section>
+
+  <div id="toast" class="fixed bottom-6 right-6 hidden max-w-md px-4 py-3 rounded-lg text-sm shadow-2xl"></div>
+</div>
+
+<script>
+  const state = { resolved: null, preview: null, editingId: null, tab: 'alert', selected: null, links: [] };
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  async function signOut() { try { await fetch('/api/auth/logout', { method: 'POST' }); } catch {} window.location.replace('/login'); }
+  fetch('/api/auth/me').then(r => r.ok ? r.json() : null).then(me => {
+    if (me && me.authenticated === false) window.location.replace('/login?next=/alerts');
+    if (me && me.role === 'admin') $('adminLink').classList.remove('hidden');
+  }).catch(() => {});
+
+  function toast(msg, kind = 'ok') {
+    const t = $('toast');
+    t.className = `fixed bottom-6 right-6 max-w-md px-4 py-3 rounded-lg text-sm shadow-2xl ${kind === 'ok' ? 'bg-emerald-700 text-white' : kind === 'warn' ? 'bg-amber-600 text-white' : 'bg-rose-700 text-white'}`;
+    t.textContent = msg;
+    clearTimeout(t._h); t._h = setTimeout(() => t.classList.add('hidden'), 5000);
+  }
+  function busy(btn, on, label) {
+    const b = $(btn);
+    if (on) { b.dataset.label = b.innerHTML; b.innerHTML = `<span class="spinner"></span> ${label || 'Working…'}`; b.disabled = true; }
+    else { b.innerHTML = b.dataset.label || b.innerHTML; b.disabled = false; }
+  }
+  async function api(path, body) {
+    const res = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+    return json;
+  }
+  const getLinks = () => $('links').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const splitEmails = () => $('emails').value.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+  const isEmail = s => /^@?[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s.replace(/^mailto:/i, '')) || /^@[a-z0-9][\w.-]*$/i.test(s);
+  const getNotify = () => [...document.querySelectorAll('.notify:checked')].map(i => i.value);
+
+  function stateBadge(s) {
+    const v = String(s || '').toLowerCase();
+    if (v === 'ok') return 'badge-ok';
+    if (v === 'warn' || v === 'warning') return 'badge-warn';
+    if (v === 'alert' || v === 'error') return 'badge-crit';
+    return 'badge-info';
+  }
+
+  function renderChips() {
+    const list = splitEmails();
+    $('chips').innerHTML = list.map(e => `<span class="chip ${isEmail(e) ? '' : 'bad'}">${esc(e)}${isEmail(e) ? '' : ' · invalid'}</span>`).join('')
+      + (list.length ? `<span class="text-[11px] text-[var(--muted)] self-center ml-1">${list.filter(isEmail).length} recipient(s)</span>` : '');
+    invalidatePreview();
+  }
+
+  function invalidatePreview() {
+    if (state.preview) {
+      state.preview = null;
+      $('btnApply').disabled = true;
+      $('previewArea').innerHTML = '<span class="text-amber-300 text-xs">Settings changed. Click Preview email again before activating.</span>';
+    }
+  }
+  ['links', 'note', 'inspectorUrl', 'rname'].forEach(id => document.addEventListener('DOMContentLoaded', () => $(id).addEventListener('input', invalidatePreview)));
+  document.addEventListener('change', e => { if (e.target.classList.contains('notify') || e.target.classList.contains('monpick')) invalidatePreview(); });
+
+  async function resolveLinks() {
+    const links = getLinks();
+    if (!links.length) return toast('Paste at least one link.', 'warn');
+    busy('btnResolve', true, 'Looking up…');
+    $('resolveStatus').textContent = '';
+    try {
+      const r = await api('/api/routing/resolve', { links });
+      state.resolved = r; state.links = links;
+      renderResolved();
+    } catch (e) { toast(e.message, 'err'); }
+    finally { busy('btnResolve', false); }
+  }
+
+  function renderResolved(preselect) {
+    const r = state.resolved;
+    if (!r) return;
+    const pre = preselect ? new Set(preselect.map(Number)) : null;
+    $('resolveStatus').textContent = `${r.monitors.length} monitor(s) found`;
+    $('resolveResult').innerHTML = `
+      ${r.errors.length ? `<div class="rounded-lg border border-amber-700/60 bg-amber-950/40 p-3 text-xs text-amber-200 space-y-1">${r.errors.map(e => `<div>⚠️ <span class="mono">${esc(e.link)}</span>: ${esc(e.error)}</div>`).join('')}</div>` : ''}
+      ${(r.dashboards.length || r.references.length) ? `<div class="flex flex-wrap gap-2 text-xs">
+        ${r.dashboards.map(d => `<a target="_blank" href="${esc(d.url)}" class="chip">📊 ${esc(d.title)}</a>`).join('')}
+        ${r.references.map(d => `<a target="_blank" href="${esc(d.url)}" class="chip">🔗 ${esc(d.url.slice(0, 60))}</a>`).join('')}
+        <span class="text-[var(--muted)] self-center">These links are included in every email.</span></div>` : ''}
+      ${r.monitors.length ? `
+      <div class="rounded-lg border border-[var(--border)] overflow-hidden">
+        <div class="flex items-center justify-between px-3 py-2 bg-[#0d1424] text-xs text-[var(--muted)]">
+          <label class="flex items-center gap-2"><input type="checkbox" id="pickAll" checked onchange="document.querySelectorAll('.monpick').forEach(c => c.checked = this.checked); invalidatePreview()"> Select all</label>
+          <span>Monitor · current state · where it came from</span>
+        </div>
+        ${r.monitors.map(m => `
+          <label class="flex items-start gap-3 px-3 py-2.5 border-t border-[var(--border)] hover:bg-[#0f172a] cursor-pointer">
+            <input type="checkbox" class="monpick mt-1" value="${m.id}" ${!pre || pre.has(m.id) ? 'checked' : ''}>
+            <div class="flex-1 min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-medium text-sm truncate">${esc(m.name)}</span>
+                <span class="px-2 py-0.5 rounded text-[10px] font-semibold ${stateBadge(m.state)}">${esc(m.state)}</span>
+                <span class="px-2 py-0.5 rounded text-[10px] badge-info">${esc(m.analysis.signal)}</span>
+                ${m.hasManagedBlock ? '<span class="px-2 py-0.5 rounded text-[10px] bg-emerald-950 text-emerald-300 border border-emerald-800">routing active</span>' : ''}
+              </div>
+              <div class="text-[11px] text-[var(--muted)] mt-0.5"><a class="text-blue-300 hover:underline mono" target="_blank" href="${esc(m.url)}">#${m.id}</a> · ${esc(m.sources.join(' · '))}${m.existingRoutings.length ? ` · already in: ${esc(m.existingRoutings.join(', '))}` : ''}</div>
+            </div>
+          </label>`).join('')}
+      </div>` : '<div class="text-xs text-[var(--muted)]">No monitor found for these links.</div>'}
+    `;
+    invalidatePreview();
+  }
+
+  function selectedMonitorIds() { return [...document.querySelectorAll('.monpick:checked')].map(c => Number(c.value)); }
+
+  function payload(validate = true) {
+    return {
+      id: state.editingId || undefined,
+      name: $('rname').value,
+      links: getLinks(),
+      emails: splitEmails(),
+      notifyOn: getNotify(),
+      note: $('note').value,
+      inspectorUrl: $('inspectorUrl').value.trim(),
+      monitorIds: selectedMonitorIds(),
+      validate
+    };
+  }
+
+  async function doPreview() {
+    if (!state.resolved) return toast('Click “Find monitors” first.', 'warn');
+    const p = payload();
+    if (!p.monitorIds.length) return toast('Select at least one monitor.', 'warn');
+    if (!p.emails.filter(isEmail).length) return toast('Add at least one valid email.', 'warn');
+    if (!p.notifyOn.length) return toast('Pick at least one state to notify on.', 'warn');
+    busy('btnPreview', true, 'Building preview…');
+    try {
+      state.preview = await api('/api/routing/preview', p);
+      state.selected = state.preview.items[0]?.id;
+      renderPreview();
+      const bad = state.preview.items.filter(i => i.validation && !i.validation.ok);
+      $('btnApply').disabled = !state.preview.items.length || bad.length === state.preview.items.length;
+      if (bad.length) toast(`${bad.length} monitor(s) failed Datadog validation. See details below.`, 'warn');
+    } catch (e) { toast(e.message, 'err'); }
+    finally { busy('btnPreview', false); }
+  }
+
+  // Minimal Datadog-markdown → HTML for the email preview
+  function md(text) {
+    const inline = s => esc(s)
+      .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, t, u) => `<a href="${u}" target="_blank">${t}</a>`)
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|\s)_([^_]+)_(?=\s|$)/g, '$1<em class="text-gray-500">$2</em>')
+      .replace(/`([^`]+)`/g, '<code>$1</code>');
+    const out = []; let list = null;
+    const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
+    for (const raw of text.split('\n')) {
+      const line = raw.trimEnd();
+      let m;
+      if (/^\*\*[^*]+\*\*$/.test(line.trim()) && !/CE Alert Routing/.test(line)) { close(); out.push(`<h4>${inline(line.trim().slice(2, -2))}</h4>`); }
+      else if ((m = line.match(/^\s*\d+\.\s+(.*)/))) { if (list !== 'ol') { close(); out.push('<ol>'); list = 'ol'; } out.push(`<li>${inline(m[1])}</li>`); }
+      else if ((m = line.match(/^\s*-\s+(.*)/))) { if (list !== 'ul') { close(); out.push('<ul>'); list = 'ul'; } out.push(`<li>${inline(m[1])}</li>`); }
+      else if (!line.trim()) { close(); }
+      else { close(); out.push(`<p class="my-1">${inline(line)}</p>`); }
+    }
+    close();
+    return out.join('');
+  }
+
+  function renderPreview() {
+    const p = state.preview;
+    if (!p || !p.items.length) { $('previewArea').innerHTML = 'Nothing to preview.'; return; }
+    const item = p.items.find(i => i.id === state.selected) || p.items[0];
+    const body = item.rendered[state.tab];
+    const subjectPrefix = { alert: '[Triggered]', warning: '[Warn]', recovery: '[Recovered]' }[state.tab];
+    const recips = p.draft.emails;
+    const v = item.validation;
+    $('previewArea').innerHTML = `
+      <div class="grid md:grid-cols-[260px,1fr] gap-4">
+        <div class="space-y-2">
+          <div class="text-xs text-[var(--muted)]">${p.items.length} monitor(s) will be updated</div>
+          <div class="space-y-1 max-h-[480px] overflow-auto pr-1">
+          ${p.items.map(i => `
+            <button onclick="state.selected=${i.id}; renderPreview()" class="w-full text-left px-3 py-2 rounded-lg border text-xs ${i.id === item.id ? 'border-blue-600 bg-blue-950/50' : 'border-[var(--border)] hover:bg-[#0f172a]'}">
+              <div class="truncate font-medium text-gray-100">${esc(i.name)}</div>
+              <div class="mt-0.5 ${!i.validation ? 'text-gray-400' : i.validation.ok ? 'text-emerald-400' : 'text-rose-400'}">${!i.validation ? 'not validated' : i.validation.ok ? '✓ validated by Datadog' : '✕ validation failed'}</div>
+            </button>`).join('')}
+          </div>
+        </div>
+        <div class="space-y-3">
+          <div class="flex flex-wrap items-center gap-2">
+            ${['alert', 'warning', 'recovery'].map(t => `<button onclick="state.tab='${t}'; renderPreview()" class="px-3 py-1.5 rounded-md text-xs font-semibold border border-[var(--border)] ${state.tab === t ? 'tab-on' : 'bg-gray-800 text-gray-300'}">${{ alert: '🔴 Alert email', warning: '🟠 Warning email', recovery: '🟢 Recovery email' }[t]}</button>`).join('')}
+            <button onclick="navigator.clipboard.writeText(state.preview.items.find(i=>i.id===${item.id}).block); toast('Datadog message block copied')" class="ml-auto text-xs text-blue-300 hover:underline">Copy raw Datadog block</button>
+          </div>
+          ${v && !v.ok ? `<div class="rounded-lg border border-rose-800 bg-rose-950/50 p-3 text-xs text-rose-200">Datadog rejected this message: ${esc(v.error)}</div>` : ''}
+          <div class="email-paper shadow-xl overflow-hidden">
+            <div class="px-5 py-3 border-b border-gray-200 bg-gray-50 text-xs text-gray-600 space-y-0.5">
+              <div><b>From:</b> Datadog Alerting &lt;alert@dtdg.eu&gt;</div>
+              <div><b>To:</b> ${esc(recips.join('; '))}</div>
+              <div><b>Subject:</b> ${subjectPrefix} ${esc(item.name)}</div>
+            </div>
+            <div class="px-5 py-4 text-sm leading-relaxed">${md(body)}</div>
+          </div>
+          <p class="text-[11px] text-[var(--muted)]">Preview uses sample values (value 42, group ce-payment). In real emails Datadog fills in the actual value, group and time. Anything already in the monitor message is kept below this block.</p>
+        </div>
+      </div>`;
+  }
+
+  async function doApply() {
+    if (!state.preview) return toast('Preview first.', 'warn');
+    const p = payload(false);
+    const n = state.preview.items.length;
+    if (!confirm(`This updates the notification message of ${n} Datadog monitor(s) so they email:\n\n${state.preview.draft.emails.join('\n')}\n\nThe original messages are backed up locally. Continue?`)) return;
+    busy('btnApply', true, 'Activating…');
+    try {
+      const r = await api('/api/routing/apply', p);
+      const failed = r.results.filter(x => !x.ok);
+      if (failed.length) toast(`${r.results.length - failed.length} monitor(s) updated, ${failed.length} failed: ${failed[0].error}`, 'err');
+      else toast(`Alerts are active on ${r.results.length} monitor(s).`);
+      state.editingId = r.routing.id;
+      await loadRoutings();
+    } catch (e) { toast(e.message, 'err'); }
+    finally { busy('btnApply', false); }
+  }
+
+  async function loadRoutings() {
+    try {
+      const { routings } = await api('/api/routing/list');
+      $('routings').innerHTML = routings.length ? routings.map(r => {
+        const fails = (r.lastApply?.results || []).filter(x => !x.ok);
+        return `
+        <div class="rounded-lg border border-[var(--border)] p-4 flex flex-col md:flex-row md:items-start justify-between gap-3">
+          <div class="space-y-1 min-w-0">
+            <div class="font-semibold">${esc(r.name)} ${state.editingId === r.id ? '<span class="text-[10px] ml-1 px-1.5 py-0.5 rounded badge-info">editing</span>' : ''}</div>
+            <div class="text-xs text-[var(--muted)]">${r.monitorIds.length} monitor(s) · notifies on ${esc(r.notifyOn.join(', '))} · updated ${esc((r.updatedAt || '').replace('T', ' ').slice(0, 16))} UTC</div>
+            <div class="flex flex-wrap gap-1.5 mt-1">${r.emails.map(e => `<span class="chip">${esc(e)}</span>`).join('')}</div>
+            <div class="text-[11px] text-[var(--muted)] mt-1">${(r.dashboards || []).map(d => `📊 ${esc(d.title)}`).join(' · ')}</div>
+            ${fails.length ? `<div class="text-xs text-rose-300">⚠️ ${fails.length} monitor(s) failed on last update: ${esc(fails[0].error)}</div>` : ''}
+          </div>
+          <div class="flex gap-2 shrink-0">
+            <button onclick='editRouting(${JSON.stringify(r.id)})' class="px-3 py-1.5 rounded-md text-xs font-semibold bg-gray-800 hover:bg-gray-700 border border-gray-700">Edit</button>
+            <button onclick='removeRouting(${JSON.stringify(r.id)}, ${JSON.stringify(r.name)})' class="px-3 py-1.5 rounded-md text-xs font-semibold bg-rose-900/60 hover:bg-rose-800 text-rose-100 border border-rose-800">Remove</button>
+          </div>
+        </div>`;
+      }).join('') : '<div class="text-xs text-[var(--muted)]">No routing yet.</div>';
+      state.routings = routings;
+    } catch (e) { $('routings').innerHTML = `<div class="text-rose-300 text-xs">${esc(e.message)}</div>`; }
+  }
+
+  async function editRouting(id) {
+    const r = (state.routings || []).find(x => x.id === id);
+    if (!r) return;
+    state.editingId = id;
+    $('links').value = (r.links || []).join('\n');
+    $('emails').value = r.emails.join('; ');
+    $('rname').value = r.name;
+    $('note').value = r.note || '';
+    $('inspectorUrl').value = r.inspectorUrl || '';
+    document.querySelectorAll('.notify').forEach(c => c.checked = r.notifyOn.includes(c.value));
+    renderChips();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    busy('btnResolve', true, 'Looking up…');
+    try {
+      state.resolved = await api('/api/routing/resolve', { links: r.links });
+      renderResolved(r.monitorIds);
+    } catch (e) { toast(e.message, 'err'); }
+    finally { busy('btnResolve', false); }
+    loadRoutings();
+  }
+
+  async function removeRouting(id, name) {
+    if (!confirm(`Remove "${name}"?\n\nThe managed block and these email handles will be removed from the monitors. The rest of each monitor message stays as it is.`)) return;
+    try {
+      const r = await api('/api/routing/remove', { id });
+      if (r.removed) toast('Routing removed.');
+      else toast(`Some monitors could not be updated: ${r.results.find(x => !x.ok)?.error}`, 'err');
+      if (state.editingId === id) state.editingId = null;
+      loadRoutings();
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
+  // Prefill from ?link=... (used by the "Route alerts" buttons on the main inspector)
+  document.addEventListener('DOMContentLoaded', () => {
+    const qs = new URLSearchParams(location.search);
+    const links = qs.getAll('link');
+    if (links.length) { $('links').value = links.join('\n'); resolveLinks(); }
+    loadRoutings();
+  });
+</script>
+</body>
+</html>

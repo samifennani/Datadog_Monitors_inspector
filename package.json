@@ -1,0 +1,17 @@
+{
+  "name": "monitor-inspector",
+  "version": "1.0.0",
+  "description": "Shareable Monitor Inspector with Token Authentication & Admin Token Management",
+  "main": "daily_monitor_inspector.js",
+  "scripts": {
+    "start": "node daily_monitor_inspector.js --serve --open",
+    "launch:monitors": "node daily_monitor_inspector.js --serve --open",
+    "serve": "node daily_monitor_inspector.js --serve",
+    "serve:monitors": "node daily_monitor_inspector.js --serve",
+    "check": "node daily_monitor_inspector.js",
+    "package:share": "node scripts/build_shareable_package.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

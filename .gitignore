@@ -1,0 +1,23 @@
+# ── Secrets: never commit ──
+.env
+.env.local
+.env.*.local
+auth_tokens.json
+ADMIN_TOKEN_KEEP_PRIVATE.txt
+
+# ── Personal / generated runtime data (each teammate has their own) ──
+custom_monitors.json
+alert_routings.json
+monitor_message_backups.json
+monitor_history.json
+
+# ── Build output & dependencies ──
+dist/
+node_modules/
+
+# ── Logs & OS files ──
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+desktop.ini
